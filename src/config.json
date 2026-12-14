@@ -19,8 +19,13 @@
   "SYNTH_STRATEGY": "AREA 0",
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
-  "//": "The value is in nanoseconds, so 30ns == 33.3MHz. At 20ns the 2-SM build missed setup in the slow corner (fmax 35.5MHz at 1.08V/125C), so the target is 30ns.",
-  "CLOCK_PERIOD": 30,
+  "//": "The value is in nanoseconds, so 40ns == 25MHz. Slow corner (1.08V/125C) fmax was 35.5MHz with a 20ns target and 30.6MHz with a 30ns target; typical corner was 49 to 57MHz.",
+  "//": "The resizer stops at the target and detailed routing then costs about 3ns, so 40ns plus the setup margins below leaves worst corner slack.",
+  "CLOCK_PERIOD": 40,
+
+  "//": "Setup slack margins (ns) so placement and global route repair aim below the clock period.",
+  "PL_RESIZER_SETUP_SLACK_MARGIN": 4.0,
+  "GRT_RESIZER_SETUP_SLACK_MARGIN": 2.0,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
