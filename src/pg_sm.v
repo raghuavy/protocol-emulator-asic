@@ -219,8 +219,6 @@ module pg_sm #(
 
   wire [2:0]  irq_idx  = arg[4] ? {arg[2], arg[1:0] + SM_ID} : arg[2:0];
 
-  wire [31:0] out_lmask = lowmask(out_count);
-  wire [31:0] set_lmask = lowmask({3'd0, set_count});
 
   // ---------------------------------------------------------------------------
   // Execute (combinational)
@@ -230,7 +228,10 @@ module pg_sm #(
   reg        jump;
   reg [4:0]  jump_target;
   reg        stall;
-  reg [31:0] c_out_mask, c_out_val, c_dir_mask, c_dir_val;
+  reg        pw_en, pw_dir;        // pin write from OUT/SET/MOV, to PINDIRS if pw_dir
+  reg [4:0]  pw_base;
+  reg [5:0]  pw_cnt;
+  reg [31:0] pw_data;
   reg        c_tx_pop, c_rx_push;
   reg [31:0] c_rx_data;
   reg [7:0]  c_irq_set, c_irq_clr;
@@ -252,8 +253,7 @@ module pg_sm #(
     n_isr_cnt = isr_cnt; n_osr_cnt = osr_cnt;
     jump = 1'b0; jump_target = 5'd0;
     stall = 1'b0;
-    c_out_mask = 32'd0; c_out_val = 32'd0;
-    c_dir_mask = 32'd0; c_dir_val = 32'd0;
+    pw_en = 1'b0; pw_dir = 1'b0; pw_base = out_base; pw_cnt = out_count; pw_data = 32'd0;
     c_tx_pop = 1'b0; c_rx_push = 1'b0; c_rx_data = isr;
     c_irq_set = 8'd0; c_irq_clr = 8'd0;
     new_exec = 1'b0; new_exec_instr = 16'd0;
@@ -352,17 +352,12 @@ module pg_sm #(
         end
         cnt_sum   = {1'b0, src_cnt} + {1'b0, nbits};
         n_osr_cnt = sat32(cnt_sum);
+        pw_data = dout;
         case (arg[7:5])
-          3'd0: begin
-            c_out_mask = rotl32(out_lmask, out_base);
-            c_out_val  = rotl32(dout & out_lmask, out_base);
-          end
+          3'd0: pw_en = 1'b1;
           3'd1: n_x = dout;
           3'd2: n_y = dout;
-          3'd4: begin
-            c_dir_mask = rotl32(out_lmask, out_base);
-            c_dir_val  = rotl32(dout & out_lmask, out_base);
-          end
+          3'd4: begin pw_en = 1'b1; pw_dir = 1'b1; end
           3'd5: begin jump = 1'b1; jump_target = dout[4:0]; end
           3'd6: begin n_isr = dout; n_isr_cnt = nbits; end
           3'd7: begin new_exec = 1'b1; new_exec_instr = dout[15:0]; end
@@ -420,11 +415,9 @@ module pg_sm #(
           2'd2:    dout = bitrev32(src_v);
           default: dout = src_v;
         endcase
+        pw_data = dout;
         case (arg[7:5])
-          3'd0: begin
-            c_out_mask = rotl32(out_lmask, out_base);
-            c_out_val  = rotl32(dout & out_lmask, out_base);
-          end
+          3'd0: pw_en = 1'b1;
           3'd1: n_x = dout;
           3'd2: n_y = dout;
           3'd3: begin crc_wr_sm = 1'b1; crc_wdata_sm = dout; end
@@ -456,17 +449,14 @@ module pg_sm #(
 
       // ---------------------------------------------------------------- SET
       default: begin
+        pw_base = set_base;
+        pw_cnt  = {3'd0, set_count};
+        pw_data = {27'd0, arg[4:0]};
         case (arg[7:5])
-          3'd0: begin
-            c_out_mask = rotl32(set_lmask, set_base);
-            c_out_val  = rotl32({27'd0, arg[4:0]} & set_lmask, set_base);
-          end
+          3'd0: pw_en = 1'b1;
           3'd1: n_x = {27'd0, arg[4:0]};
           3'd2: n_y = {27'd0, arg[4:0]};
-          3'd4: begin
-            c_dir_mask = rotl32(set_lmask, set_base);
-            c_dir_val  = rotl32({27'd0, arg[4:0]} & set_lmask, set_base);
-          end
+          3'd4: begin pw_en = 1'b1; pw_dir = 1'b1; end
           default: ;
         endcase
       end
@@ -480,8 +470,14 @@ module pg_sm #(
   wire apply_ss = run && ss_enable;
 
   // Side-set has priority over OUT/SET/MOV for the same pins.
-  wire [31:0] ex_out_mask = commit ? c_out_mask : 32'd0;
-  wire [31:0] ex_dir_mask = commit ? c_dir_mask : 32'd0;
+  wire [31:0] pw_lmask    = lowmask(pw_cnt);
+  wire [31:0] pw_mask     = rotl32(pw_lmask, pw_base);
+  wire [31:0] pw_val      = rotl32(pw_data & pw_lmask, pw_base);
+  wire        pw_go       = commit && pw_en;
+  wire [31:0] c_out_val   = pw_val;
+  wire [31:0] c_dir_val   = pw_val;
+  wire [31:0] ex_out_mask = (pw_go && !pw_dir) ? pw_mask : 32'd0;
+  wire [31:0] ex_dir_mask = (pw_go &&  pw_dir) ? pw_mask : 32'd0;
   wire        ss_to_out   = apply_ss && !side_pindir;
   wire        ss_to_dir   = apply_ss && side_pindir;
 

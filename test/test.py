@@ -305,3 +305,292 @@ async def test_fifo_join(dut):
         vals.append(await h.rd(pgl.sm_reg(sm, pgl.X)))
     assert vals == list(range(100, 108)), vals
     assert (await h.rd(pgl.FSTAT) >> (24 + sm)) & 1 == 1
+
+
+async def capture_edges(dut, g, duration_ns):
+    """Sample output pin g every clock, return [(time_ns, level)] at each change."""
+    edges = []
+    prev = None
+    t = 0
+    while t < duration_ns:
+        v = gpio_level(dut, g)
+        if v != prev:
+            edges.append((t, v))
+            prev = v
+        await Timer(CLK_NS, unit="ns")
+        t += CLK_NS
+    return edges
+
+
+@cocotb.test()
+async def test_ws2812(dut):
+    """WS2812 LED data: pulse widths encode two 24 bit GRB pixels."""
+    h, _ = await start(dut)
+    p = PROGS["ws2812"]
+    pin = pgl.out(4)                           # G12
+    await h.load(p, 0)
+    await h.configure(0, p, 0, clk_div=pgl.clkdiv(F_SYS, 10 * 800_000),
+                      shift=pgl.shiftctrl(autopull=True, out_right=False, pull_thresh=24),
+                      sideset_base=pin)
+    pixels = [0xFF0080, 0x12AB34]
+    await h.put(0, *[px << 8 for px in pixels])   # queue both before starting
+    cap = cocotb.start_soon(capture_edges(dut, pin, 70_000))
+    await h.enable(0b0001)
+    edges = await cap
+    highs = [edges[i + 1][0] - edges[i][0] for i in range(len(edges) - 1) if edges[i][1] == 1]
+    bits = [1 if w > 560 else 0 for w in highs]
+    assert len(bits) == 48, (len(bits), highs[:5])
+    got = [int("".join(map(str, bits[i:i + 24])), 2) for i in (0, 24)]
+    assert got == pixels, [hex(g) for g in got]
+    assert all(200 <= w <= 300 or 825 <= w <= 925 for w in highs), sorted(set(highs))
+
+
+@cocotb.test()
+async def test_manchester(dut):
+    """Manchester line code, IEEE 802.3 convention, decoded at 1/4 and 3/4 of each bit."""
+    h, _ = await start(dut)
+    p = PROGS["manchester_tx"]
+    pin = pgl.out(5)                           # G13
+    await h.load(p, 32)
+    await h.configure(1, p, 32, clk_div=4 << 16, entry=p.public["start"],
+                      shift=pgl.shiftctrl(autopull=True, out_right=True, pull_thresh=32),
+                      sideset_base=pin)
+    word = 0xC3A5F00E                          # bit 0 is 0, so the first bit starts with a rising edge
+    T = 12 * 4 * CLK_NS                        # 960 ns per bit
+
+    async def decode():
+        while gpio_level(dut, pin) == 0:
+            await Timer(CLK_NS, unit="ns")
+        bits = 0
+        await Timer(T // 4, unit="ns")
+        for i in range(32):
+            first = gpio_level(dut, pin)
+            await Timer(T // 2, unit="ns")
+            second = gpio_level(dut, pin)
+            await Timer(T // 2, unit="ns")
+            assert first != second, "missing mid bit transition at bit %d" % i
+            bits |= second << i                # low then high means 1
+        return bits
+
+    await h.enable(0b0010)
+    dec = cocotb.start_soon(decode())
+    await h.put(1, word)
+    assert await dec == word
+
+
+@cocotb.test()
+async def test_irq_handshake(dut):
+    """IRQ WAIT on one SM is released by WAIT IRQ on another, then both mark a pin."""
+    h, _ = await start(dut)
+    from pgasm import assemble_one
+    a = assemble_one(""".program a
+        irq wait 1
+        set pins, 1
+    hang:
+        jmp hang""")
+    b = assemble_one(""".program b
+        wait 1 irq 1
+        set pins, 1
+    hang:
+        jmp hang""")
+    await h.load(a, 0)
+    await h.load(b, 8)
+    await h.configure(0, a, 0, clk_div=3 << 16, set_base=pgl.out(0), set_count=1)
+    await h.configure(1, b, 8, clk_div=5 << 16, set_base=pgl.out(1), set_count=1)
+    await h.enable(0b0001)                     # only A runs: it raises flag 1 and stalls
+    await Timer(2, unit="us")
+    assert await h.rd(pgl.IRQ) == 0b10
+    assert gpio_level(dut, pgl.out(0)) == 0
+    assert (await h.rd(pgl.sm_reg(0, pgl.EXECCTRL))) >> 31 == 1     # A is stalled
+    await h.wr(pgl.CTRL, 0b0011 | (0b0010 << 4))   # start B without restarting A
+    await Timer(2, unit="us")
+    assert await h.rd(pgl.IRQ) == 0
+    assert gpio_level(dut, pgl.out(0)) == 1
+    assert gpio_level(dut, pgl.out(1)) == 1
+
+
+# ----------------------------------------------------------------------------
+# Lockstep co-simulation against the Python reference model (RTL only)
+# ----------------------------------------------------------------------------
+import random                                                          # noqa: E402
+from cocotb.triggers import FallingEdge                                # noqa: E402
+from pg_model import Chip                                              # noqa: E402
+
+GATES = os.environ.get("GATES") == "yes"
+
+
+def _int(h):
+    v = h.value
+    try:
+        return int(v)
+    except ValueError:                      # unwritten FIFO storage is X
+        return int(str(v).lower().replace("x", "0").replace("z", "0"), 2)
+
+
+def _snapshot_rtl(top):
+    """Copy RTL state (program memory, config, SM state, FIFOs) into a model Chip."""
+    chip = Chip()
+    imem = _int(top.imem)
+    chip.imem = [(imem >> (16 * k)) & 0xFFFF for k in range(64)]
+    chip.en = _int(top.sm_en)
+    chip.irq = _int(top.irq_flags)
+    chip.gout, chip.goe = _int(top.gpio_out), _int(top.gpio_oe)
+    cc = _int(top.chain_cfg)
+    chip.chain = {i: (cc >> (4 * i)) & 3 for i in range(4) if (cc >> (4 * i + 2)) & 1}
+    for i in range(4):
+        g = top.g_sm[i]
+        u = g.u_sm
+        st = chip.sm[i]
+        for f in st.FIELDS:
+            setattr(st, f, _int(getattr(u, f)))
+        pinc = _int(g.pinctrl)
+        st.cfg = dict(
+            div_int=_int(g.div_int), div_frac=_int(g.div_frac),
+            side_en=_int(g.side_en), side_pindir=_int(g.side_pindir), jmp_pin=_int(g.jmp_pin),
+            wrap_top=_int(g.wrap_top), wrap_bottom=_int(g.wrap_bottom),
+            status_sel=_int(g.status_sel), status_n=_int(g.status_n),
+            pull_thresh=_int(g.pull_thresh), push_thresh=_int(g.push_thresh),
+            out_right=_int(g.out_shiftdir), in_right=_int(g.in_shiftdir),
+            autopull=_int(g.autopull), autopush=_int(g.autopush),
+            sideset_count=pinc >> 29, set_count=(pinc >> 26) & 7, out_count=(pinc >> 20) & 63,
+            in_base=(pinc >> 15) & 31, sideset_base=(pinc >> 10) & 31, set_base=(pinc >> 5) & 31,
+            out_base=pinc & 31, crc_en=_int(g.crc_en), crc_src=_int(g.crc_src),
+            crc_dir=_int(g.crc_dir), crc_width_m1=_int(g.crc_width_m1), crc_poly=_int(g.crc_poly),
+            prog_base=_int(g.prog_base))
+        for fifo, dst in ((g.u_f0, chip.txf[i]), (g.u_f1, chip.rxf[i])):
+            mems = [_int(getattr(fifo, "mem%d" % k)) for k in range(4)]
+            rp, cnt = _int(fifo.rptr), _int(fifo.count)
+            dst.extend(mems[(rp + k) & 3] for k in range(cnt))
+    return chip
+
+
+def _compare(top, chip, cycle):
+    errs = []
+    for name, rtl, mod in (("gpio_out", _int(top.gpio_out), chip.gout),
+                           ("gpio_oe", _int(top.gpio_oe), chip.goe),
+                           ("irq", _int(top.irq_flags), chip.irq)):
+        if rtl != mod:
+            errs.append("%s rtl=%08x model=%08x" % (name, rtl, mod))
+    for i in range(4):
+        g = top.g_sm[i]
+        u = g.u_sm
+        st = chip.sm[i]
+        for f in st.FIELDS:
+            rv, mv = _int(getattr(u, f)), int(getattr(st, f))
+            if rv != mv:
+                errs.append("SM%d.%s rtl=%x model=%x" % (i, f, rv, mv))
+        if _int(g.u_f0.count) != len(chip.txf[i]) or _int(g.u_f1.count) != len(chip.rxf[i]):
+            errs.append("SM%d fifo levels rtl=%d/%d model=%d/%d" % (
+                i, _int(g.u_f0.count), _int(g.u_f1.count), len(chip.txf[i]), len(chip.rxf[i])))
+    if errs:
+        raise AssertionError("cycle %d: %s" % (cycle, "; ".join(errs[:6])))
+
+
+def _rand_instr(rng, linear=False):
+    """Random instruction, weighted so programs keep running instead of stalling.
+    linear=True avoids every kind of jump, so each instruction in the window runs."""
+    delay = rng.choice([0, 0, 0, 1, 2, rng.getrandbits(5)])
+    op = rng.choices(range(8), weights=[0 if linear else 22, 7, 14, 16, 8, 18, 4, 14])[0]
+    arg = rng.getrandbits(8)
+    if op == 1 and rng.random() < 0.7:                 # WAIT mostly on toggling pins
+        arg = (arg & 0x9F) | (rng.choice([0, 1]) << 5)
+    if op == 4:                                        # PUSH/PULL mostly non blocking
+        arg &= 0xDF if rng.random() < 0.8 else 0xFF
+    if op == 6:                                        # IRQ mostly set or clear, rarely wait
+        arg &= 0xDF if rng.random() < 0.85 else 0xFF
+    if linear and ((op == 3 and arg >> 5 in (5, 7)) or (op == 5 and arg >> 5 in (4, 5))):
+        arg &= 0x1F                                    # no OUT PC/EXEC, MOV EXEC/PC
+    return (op << 13) | (delay << 8) | arg
+
+
+@cocotb.test(skip=GATES)
+async def test_random_lockstep(dut):
+    """Random programs and configs on all 4 SMs, compared every cycle with the Python model."""
+    top = dut.user_project
+    seeds = [int(s) for s in os.environ.get("PG_SEEDS", ",".join(str(k) for k in range(1, 17))).split(",")]
+    cycles = int(os.environ.get("PG_CYCLES", "800"))
+    total_busy = 0
+    cov = {}
+    for seed in seeds:
+        rng = random.Random(seed)
+        h, pins = await start(dut)
+        linear = seed % 2 == 0
+        bases = [rng.getrandbits(6) for _ in range(4)]
+        imem = [_rand_instr(rng, linear) if (linear or rng.random() < 0.9) else rng.getrandbits(16)
+                for _ in range(64)]
+        if linear:
+            # plant an IRQ handshake (SM0 irq wait k, SM1 wait 1 irq k) and a blocking push
+            k = rng.getrandbits(3)
+            imem[(bases[0] + rng.getrandbits(5)) & 63] = 0xC020 | k
+            imem[(bases[1] + rng.getrandbits(5)) & 63] = 0x20C0 | k
+            imem[(bases[2] + rng.getrandbits(5)) & 63] = 0x8020
+            imem[(bases[3] + rng.getrandbits(5)) & 63] = 0x2040 | rng.getrandbits(3)   # wait 0 irq
+            imem[(bases[3] + rng.getrandbits(5)) & 63] = 0x2000 | rng.getrandbits(5)   # wait 0 gpio
+            # blocking pulls at the window start, while the TX FIFOs still hold data
+            imem[bases[2]] = 0x80A0                                                   # pull block
+            imem[bases[3]] = 0x80E0                                                   # pull ifempty block
+            # 1 bit IN and OUT so the CRC units see traffic in both directions
+            imem[(bases[0] + 1) & 63] = 0x4001                                        # in pins, 1
+            imem[(bases[1] + 1) & 63] = 0x6061                                        # out null, 1
+        await h.wr(pgl.INSTR_ADDR, 0)
+        await h.wr(pgl.INSTR_DATA, *imem)
+        for i in range(4):
+            await h.wr(pgl.sm_reg(i, pgl.CLKDIV),
+                       (rng.choice([1, 1, 1, 2, 3]) << 16) | (rng.choice([0, 0, 0x40, 0x80, rng.getrandbits(8)]) << 8))
+            ex = rng.getrandbits(32) & 0x7F01F79F
+            if linear:
+                ex = (ex & ~0x1FF80) | (31 << 12)          # wrap 0..31
+            await h.wr(pgl.sm_reg(i, pgl.EXECCTRL), ex)
+            sc = rng.getrandbits(30) & 0x3FFC0000
+            sc |= (rng.random() < 0.3) << 17 | (rng.random() < 0.3) << 16    # autopull, autopush
+            await h.wr(pgl.sm_reg(i, pgl.SHIFTCTRL), sc)
+            await h.wr(pgl.sm_reg(i, pgl.PINCTRL), rng.getrandbits(32))
+            await h.wr(pgl.sm_reg(i, pgl.CRC_POLY), rng.getrandbits(32))
+            await h.wr(pgl.sm_reg(i, pgl.CRC_CTRL), (rng.getrandbits(13) & 0x1F06) | (rng.random() < 0.8))
+            await h.wr(pgl.sm_reg(i, pgl.CRC_VAL), rng.getrandbits(32))
+            await h.wr(pgl.sm_reg(i, pgl.PROG_BASE), bases[i])
+            await h.put(i, *[rng.getrandbits(32) for _ in range(4)])
+        perm = list(range(4))
+        rng.shuffle(perm)
+        await h.wr(pgl.CHAIN, pgl.chain({d: perm[d] for d in range(4) if rng.random() < 0.6}))
+        await h.wr(pgl.CTRL, 0xFFF)            # enable + restart all
+        await ClockCycles(dut.clk, 8)
+        await FallingEdge(dut.clk)
+        chip = _snapshot_rtl(top)
+        busy = 0
+        for cyc in range(cycles):
+            # RTL state here is the state after the last rising edge, same as the model
+            if rng.random() < 0.15:
+                pins.uio = rng.getrandbits(8)
+                pins.ui = (rng.getrandbits(5) << 3) | 0b010
+                pins.apply()
+            chip.step(_int(top.pins_in))        # model: one rising edge
+            await FallingEdge(dut.clk)          # RTL: one rising edge
+            _compare(top, chip, cyc)
+            busy += sum(1 for st in chip.sm if not st.stalled and (chip.en >> chip.sm.index(st)) & 1)
+        dut._log.info("seed %d: %d cycles in lockstep, %d SM-cycles not stalled", seed, cycles, busy)
+        total_busy += busy
+        for k, v in chip.cov.items():
+            cov[k] = cov.get(k, 0) + v
+    assert total_busy > len(seeds) * cycles // 2, "random programs stalled too much to be useful"
+    # functional coverage: every instruction variant that is not reserved
+    want = set()
+    for c in range(8):
+        want.add("jmp cond=%d" % c)
+        want.add("in src=%d" % c)
+        want.add("out dst=%d" % c)
+        want.add("mov dst=%d" % c)
+        want.add("mov src=%d" % c)
+    want |= {"wait src=%d pol=%d" % (a, b) for a in range(3) for b in range(2)}
+    want |= {"%s flag=%d block=%d" % (o, f, b) for o in ("push", "pull") for f in range(2) for b in range(2)}
+    want |= {"mov op=0", "mov op=1", "mov op=2"}
+    want |= {"irq set", "irq clear", "irq wait", "set dst=0", "set dst=1", "set dst=2", "set dst=4"}
+    want |= {"event autopull", "event autopush", "event side-set", "event exec",
+             "event crc update", "event wrap", "event delay"}
+    missing = sorted(k for k in want if cov.get(k, 0) == 0)
+    os.makedirs("output", exist_ok=True)
+    with open(os.path.join("output", "lockstep_coverage.txt"), "w") as f:
+        for k in sorted(cov):
+            f.write("%-32s %d\n" % (k, cov[k]))
+    dut._log.info("coverage bins hit: %d, required bins missing: %s", len(cov), missing)
+    assert not missing, missing

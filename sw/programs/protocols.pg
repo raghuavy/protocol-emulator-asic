@@ -118,3 +118,41 @@ bits:
     mov isr, crc
     push
 .wrap
+
+; ---------------------------------------------------------------------------
+; WS2812 / NeoPixel LED data. One bit = 10 SM cycles, so CLKDIV =
+; f_sys / (10 * 800 kHz). A 1 is high for 7 cycles, a 0 for 2.
+; Autopull with threshold 24, shift left, colors as 0xGGRRBB00 words.
+; Side-set pin is the data line.
+; ---------------------------------------------------------------------------
+.program ws2812
+.side_set 1
+.wrap_target
+bitloop:
+    out x, 1        side 0 [2]  ; low tail of the previous bit, 3 cycles
+    jmp !x do_zero  side 1 [1]  ; every bit starts high, 2 cycles
+do_one:
+    jmp bitloop     side 1 [4]  ; a 1 stays high 5 more cycles
+do_zero:
+    nop             side 0 [4]  ; a 0 goes low for 5 cycles
+.wrap
+
+; ---------------------------------------------------------------------------
+; Manchester (IEEE 802.3 convention: 0 = high then low, 1 = low then high).
+; One bit = 12 SM cycles. Autopull on, shift right (LSB first).
+; Start at the public label 'start'. Side-set pin is the line.
+; ---------------------------------------------------------------------------
+.program manchester_tx
+.side_set 1 opt
+.wrap_target
+do_one:
+    nop             side 0 [5]  ; first half low
+    jmp get_bit     side 1 [3]  ; second half high (get_bit adds 2 cycles)
+do_zero:
+    nop             side 1 [5]  ; first half high
+    nop             side 0 [3]  ; second half low
+public start:
+get_bit:
+    out x, 1                    ; next bit (stalls with the line held if the FIFO is empty)
+    jmp !x do_zero
+.wrap
