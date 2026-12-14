@@ -60,7 +60,7 @@ from polyglot import Polyglot, clkdiv, out
 prog = assemble(open("protocols.pg").read())["uart_tx"]
 pg = Polyglot(transport)                       # any SPI transport
 pg.load(prog, base=0)
-pg.configure(0, prog, base=0, clk_div=clkdiv(50e6, 8 * 115200),
+pg.configure(0, prog, base=0, clk_div=clkdiv(33.333e6, 8 * 115200),
              out_base=out(3), out_count=1, sideset_base=out(3))
 pg.enable(0b0001)
 pg.put(0, *b"hello")

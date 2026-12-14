@@ -19,8 +19,8 @@
   "SYNTH_STRATEGY": "AREA 0",
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
-  "//": "The value is in nanoseconds, so 20ns == 50MHz.",
-  "CLOCK_PERIOD": 20,
+  "//": "The value is in nanoseconds, so 30ns == 33.3MHz. At 20ns the 2-SM build missed setup in the slow corner (fmax 35.5MHz at 1.08V/125C), so the target is 30ns.",
+  "CLOCK_PERIOD": 30,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,

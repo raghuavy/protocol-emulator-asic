@@ -60,7 +60,7 @@ The Tiny Tapeout `gl_test` job reruns `test/test.py` against the gate level netl
 
 ## What is not verified
 
-1. Real silicon timing across process corners. The design is constrained at 50 MHz and the flow's static timing analysis covers the corners, but nothing replaces a measurement.
+1. Real silicon timing across process corners. The design is constrained at 33.3 MHz (30 ns), and the flow's static timing analysis covers the corners. A 20 ns build reached 35.5 MHz in the slow corner and 56.5 MHz in the typical corner, but nothing replaces a measurement.
 2. The host SPI port at speeds above clk/8. The port oversamples SCK, so this is a documented limit rather than a bug.
 3. Metastability. Pad inputs pass through 2 flop synchronizers, which is standard practice, but no formal metastability analysis was done.
 4. The MicroPython host driver in `sw/` has not been run on a demo board yet.
