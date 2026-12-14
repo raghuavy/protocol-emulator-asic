@@ -70,24 +70,26 @@ def coverage_key(instr):
 
 
 class Chip:
-    def __init__(self):
+    def __init__(self, num_sm=4):
+        self.num_sm = num_sm
         self.cov = {}
         self.imem = [0] * 64
-        self.sm = [SmState() for _ in range(4)]
+        self.sm = [SmState() for _ in range(num_sm)]
         self.en = 0
         self.irq = 0
         self.gout = 0
         self.goe = 0
-        self.txf = [[] for _ in range(4)]
-        self.rxf = [[] for _ in range(4)]
+        self.txf = [[] for _ in range(num_sm)]
+        self.rxf = [[] for _ in range(num_sm)]
         self.chain = {}         # dst SM -> src SM (dst TX FIFO fed from src RX FIFO)
 
     # ------------------------------------------------------------------ step
     def step(self, pins_in):
-        effects = [self._eval_sm(i, pins_in) for i in range(4)]
+        effects = [self._eval_sm(i, pins_in) for i in range(self.num_sm)]
         # FIFO chaining uses the FIFO levels from before this clock edge
         xfer = {dst: src for dst, src in self.chain.items()
-                if len(self.rxf[src]) > 0 and len(self.txf[dst]) < 4}
+                if dst < self.num_sm and src < self.num_sm
+                and len(self.rxf[src]) > 0 and len(self.txf[dst]) < 4}
         moved = {dst: self.rxf[src][0] for dst, src in xfer.items()}
         popped = set(xfer.values())
         # commit shared resources

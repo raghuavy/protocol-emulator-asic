@@ -1,129 +1,125 @@
-event autopull                   23
-event autopush                   7
-event crc update                 9
-event delay                      1221
-event exec                       645
-event side-set                   3737
-event wrap                       202
-in src=0                         23
-in src=1                         36
-in src=2                         34
-in src=3                         96
-in src=4                         41
-in src=5                         8
-in src=5 (stall)                 617
-in src=6                         147
-in src=6 (stall)                 539
-in src=7                         18
-in src=7 (stall)                 1119
-irq clear                        18
-irq set                          159
-irq wait                         8
-irq wait (stall)                 5296
-jmp cond=0                       905
-jmp cond=1                       104
-jmp cond=2                       132
-jmp cond=3                       140
-jmp cond=4                       16
-jmp cond=5                       63
-jmp cond=6                       54
-jmp cond=7                       84
-mov dst=0                        179
-mov dst=0 src=0                  46
-mov dst=0 src=2                  8
-mov dst=0 src=3                  35
-mov dst=0 src=4                  12
-mov dst=0 src=5                  9
-mov dst=0 src=6                  67
-mov dst=0 src=7                  2
-mov dst=1                        153
-mov dst=1 src=1                  92
-mov dst=1 src=2                  49
-mov dst=1 src=4                  4
-mov dst=1 src=5                  6
-mov dst=1 src=6                  2
-mov dst=2                        257
-mov dst=2 src=1                  115
-mov dst=2 src=3                  1
-mov dst=2 src=5                  4
-mov dst=2 src=6                  73
-mov dst=2 src=7                  64
-mov dst=3                        265
-mov dst=3 src=0                  1
-mov dst=3 src=1                  71
-mov dst=3 src=2                  6
-mov dst=3 src=3                  16
-mov dst=3 src=4                  9
-mov dst=3 src=5                  3
-mov dst=3 src=6                  27
-mov dst=3 src=7                  132
-mov dst=4                        85
-mov dst=4 src=6                  85
-mov dst=5                        913
-mov dst=5 src=1                  267
-mov dst=5 src=2                  1
-mov dst=5 src=5                  645
-mov dst=6                        9
+event autopull                   15
+event autopush                   3
+event crc update                 2
+event delay                      2233
+event exec                       731
+event side-set                   4685
+event wrap                       208
+in src=0                         8
+in src=1                         19
+in src=2                         5
+in src=3                         8
+in src=4                         8
+in src=5                         109
+in src=6                         90
+in src=6 (stall)                 1218
+in src=7                         240
+irq clear                        6
+irq set                          191
+irq wait                         1
+irq wait (stall)                 6671
+jmp cond=0                       1411
+jmp cond=1                       114
+jmp cond=2                       87
+jmp cond=3                       638
+jmp cond=4                       30
+jmp cond=5                       436
+jmp cond=6                       32
+jmp cond=7                       15
+mov dst=0                        209
+mov dst=0 src=0                  16
+mov dst=0 src=1                  1
+mov dst=0 src=2                  1
+mov dst=0 src=3                  4
+mov dst=0 src=4                  1
+mov dst=0 src=5                  2
+mov dst=0 src=6                  181
+mov dst=0 src=7                  3
+mov dst=1                        192
+mov dst=1 src=1                  179
+mov dst=1 src=2                  7
+mov dst=1 src=3                  2
+mov dst=1 src=4                  1
+mov dst=1 src=5                  1
+mov dst=1 src=6                  1
+mov dst=1 src=7                  1
+mov dst=2                        123
+mov dst=2 src=0                  1
+mov dst=2 src=6                  3
+mov dst=2 src=7                  119
+mov dst=3                        102
+mov dst=3 src=1                  1
+mov dst=3 src=2                  2
+mov dst=3 src=3                  7
+mov dst=3 src=4                  8
+mov dst=3 src=6                  1
+mov dst=3 src=7                  83
+mov dst=4                        119
+mov dst=4 src=6                  119
+mov dst=5                        539
+mov dst=5 src=1                  534
+mov dst=5 src=5                  5
+mov dst=6                        263
 mov dst=6 src=1                  1
-mov dst=6 src=2                  3
-mov dst=6 src=5                  5
-mov dst=7                        173
-mov dst=7 src=0                  59
-mov dst=7 src=3                  51
+mov dst=6 src=2                  1
+mov dst=6 src=4                  261
+mov dst=7                        428
+mov dst=7 src=0                  119
+mov dst=7 src=3                  7
 mov dst=7 src=4                  2
-mov dst=7 src=5                  1
-mov dst=7 src=6                  60
-mov op=0                         236
-mov op=1                         1193
-mov op=2                         365
-mov op=3                         240
-mov src=0                        106
-mov src=1                        546
-mov src=2                        67
-mov src=3                        103
-mov src=4                        27
-mov src=5                        673
-mov src=6                        314
-mov src=7                        198
-out dst=0                        64
-out dst=0 (stall)                614
-out dst=1                        286
-out dst=1 (stall)                552
-out dst=2                        10
-out dst=3                        126
-out dst=3 (stall)                5
-out dst=4                        22
-out dst=5                        260
-out dst=6                        16
-out dst=7                        560
-out dst=7 (stall)                635
-pull flag=0 block=0              35
-pull flag=0 block=1              10
-pull flag=0 block=1 (stall)      4
-pull flag=1 block=0              16
-pull flag=1 block=1              11
-push flag=0 block=0              15
-push flag=0 block=1              15
-push flag=0 block=1 (stall)      895
-push flag=1 block=0              39
-push flag=1 block=1              59
-set dst=0                        30
-set dst=1                        101
-set dst=2                        305
-set dst=3                        126
-set dst=4                        56
-set dst=5                        46
-set dst=6                        113
-set dst=7                        77
-wait src=0 pol=0                 32
-wait src=0 pol=0 (stall)         318
-wait src=0 pol=1                 28
-wait src=0 pol=1 (stall)         5219
-wait src=1 pol=0                 7
-wait src=1 pol=0 (stall)         11
-wait src=1 pol=1                 16
-wait src=1 pol=1 (stall)         8392
-wait src=2 pol=0                 12
-wait src=2 pol=1                 9
-wait src=2 pol=1 (stall)         1325
+mov dst=7 src=5                  181
+mov dst=7 src=6                  119
+mov op=0                         308
+mov op=1                         674
+mov op=2                         677
+mov op=3                         316
+mov src=0                        136
+mov src=1                        716
+mov src=2                        11
+mov src=3                        20
+mov src=4                        273
+mov src=5                        189
+mov src=6                        424
+mov src=7                        206
+out dst=0                        14
+out dst=0 (stall)                1575
+out dst=1                        13
+out dst=2                        6
+out dst=3                        10
+out dst=4                        5
+out dst=5                        1132
+out dst=6                        6
+out dst=6 (stall)                377
+out dst=7                        612
+out dst=7 (stall)                914
+pull flag=0 block=0              21
+pull flag=0 block=1              4
+pull flag=1 block=0              12
+pull flag=1 block=1              1
+pull flag=1 block=1 (stall)      464
+push flag=0 block=0              237
+push flag=0 block=1              13
+push flag=0 block=1 (stall)      1012
+push flag=1 block=0              197
+push flag=1 block=1              121
+set dst=0                        7
+set dst=1                        13
+set dst=2                        562
+set dst=3                        81
+set dst=4                        16
+set dst=5                        2
+set dst=6                        5
+set dst=7                        137
+wait src=0 pol=0                 17
+wait src=0 pol=0 (stall)         19
+wait src=0 pol=1                 1
+wait src=0 pol=1 (stall)         5020
+wait src=1 pol=0                 57
+wait src=1 pol=0 (stall)         1524
+wait src=1 pol=1                 8
+wait src=1 pol=1 (stall)         6478
+wait src=2 pol=0                 15
+wait src=2 pol=1                 1
+wait src=2 pol=1 (stall)         11603
+wait src=3 pol=0                 1
 wait src=3 pol=1                 1

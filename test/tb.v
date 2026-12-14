@@ -23,8 +23,15 @@ module tb ();
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
 
-  // Polyglot top level
+  // Polyglot top level. RTL runs can pick the SM count with make NUM_SM=4.
+`ifdef GL_TEST
   tt_um_raghuavy_polyglot user_project (
+`else
+`ifndef PG_NUM_SM
+`define PG_NUM_SM 2
+`endif
+  tt_um_raghuavy_polyglot #(.NUM_SM(`PG_NUM_SM)) user_project (
+`endif
       .ui_in  (ui_in),    // Dedicated inputs
       .uo_out (uo_out),   // Dedicated outputs
       .uio_in (uio_in),   // IOs: Input path

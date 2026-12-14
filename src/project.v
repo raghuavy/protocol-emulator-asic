@@ -20,7 +20,13 @@
 
 `default_nettype none
 
-module tt_um_raghuavy_polyglot (
+module tt_um_raghuavy_polyglot #(
+    // Number of state machines (1 to 4). The register map, ISA and software
+    // are the same for every value. The taped out configuration uses 2, which
+    // routes comfortably in 8x4 tiles on the three signal metal layers; all
+    // 4 SM builds pass the same simulation suite.
+    parameter integer NUM_SM = 2
+) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
     input  wire [7:0] uio_in,
@@ -32,6 +38,7 @@ module tt_um_raghuavy_polyglot (
 );
 
   localparam [31:0] CHIP_ID = 32'h5047_4C54;  // "PGLT"
+  localparam [3:0]  SM_MASK = (NUM_SM >= 4) ? 4'hF : ((4'd1 << NUM_SM) - 4'd1);
 
   // ---------------------------------------------------------------------------
   // Pad input synchronizers
@@ -84,7 +91,7 @@ module tt_um_raghuavy_polyglot (
   );
 
   wire        is_glob  = (bus_addr[6:4] == 3'd0);
-  wire        is_sm    = (bus_addr[6:4] != 3'd0) && (bus_addr[6:4] <= 3'd4);
+  wire        is_sm    = (bus_addr[6:4] != 3'd0) && ({1'b0, bus_addr[6:4]} <= NUM_SM[3:0]);
   wire [1:0]  sm_sel   = bus_addr[5:4] - 2'd1;   // 0x1n..0x4n -> SM0..SM3
   wire [3:0]  reg_off  = bus_addr[3:0];
 
@@ -120,9 +127,9 @@ module tt_um_raghuavy_polyglot (
       sm_restart     <= 4'd0;
       clkdiv_restart <= 4'd0;
       if (g_wr && reg_off == 4'h1) begin
-        sm_en          <= bus_wdata[3:0];
-        sm_restart     <= bus_wdata[7:4];
-        clkdiv_restart <= bus_wdata[11:8];
+        sm_en          <= bus_wdata[3:0] & SM_MASK;
+        sm_restart     <= bus_wdata[7:4] & SM_MASK;
+        clkdiv_restart <= bus_wdata[11:8] & SM_MASK;
       end
       if (g_wr && reg_off == 4'h6) instr_ptr <= bus_wdata[5:0];
       if (imem_wr) begin
@@ -154,7 +161,28 @@ module tt_um_raghuavy_polyglot (
 
   genvar i;
   generate
-    for (i = 0; i < 4; i = i + 1) begin : g_sm
+    for (i = NUM_SM; i < 4; i = i + 1) begin : g_absent
+      // Tie-offs for SM slots that are not built
+      assign sm_irq_set[i]       = 8'd0;
+      assign sm_irq_clr[i]       = 8'd0;
+      assign hrx_empty[i]        = 1'b1;
+      assign hrx_data[32*i+:32]  = 32'd0;
+      assign htx_full[i]         = 1'b1;
+      assign chain_xfer[i]       = 1'b0;
+      assign chain_pop[i]        = 1'b0;
+      assign sm_out_mask[32*i+:32] = 32'd0;
+      assign sm_out_val[32*i+:32]  = 32'd0;
+      assign sm_dir_mask[32*i+:32] = 32'd0;
+      assign sm_dir_val[32*i+:32]  = 32'd0;
+      assign sm_rdata[32*i+:32]  = 32'd0;
+      assign sm_rx_full_f[i]     = 1'b0;
+      assign sm_rx_empty_f[i]    = 1'b1;
+      assign sm_tx_full_f[i]     = 1'b1;
+      assign sm_tx_empty_f[i]    = 1'b1;
+      assign sm_tx_lvl[4*i+:4]   = 4'd0;
+      assign sm_rx_lvl[4*i+:4]   = 4'd0;
+    end
+    for (i = 0; i < NUM_SM; i = i + 1) begin : g_sm
       // ------------------------------------------------ config registers
       reg [15:0] div_int;
       reg [7:0]  div_frac;
@@ -442,6 +470,7 @@ module tt_um_raghuavy_polyglot (
         4'h9: bus_rdata = gpio_oe;
         4'hA: bus_rdata = pins_in;
         4'hB: bus_rdata = {16'd0, chain_cfg};
+        4'hC: bus_rdata = {8'd64, 8'd4, 8'd0, NUM_SM[7:0]};   // CAPS: imem depth, FIFO depth, SM count
         default: bus_rdata = 32'd0;
       endcase
     end else if (is_sm) begin
@@ -458,6 +487,6 @@ module tt_um_raghuavy_polyglot (
   assign uio_out = gpio_out[7:0];
   assign uio_oe  = gpio_oe[7:0];
 
-  wire _unused = &{ena, bus_rd, 1'b0};
+  wire _unused = &{ena, bus_rd, sm_restart, clkdiv_restart, htx_full, chain_pop, 1'b0};
 
 endmodule

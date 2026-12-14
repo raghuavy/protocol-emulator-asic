@@ -35,6 +35,11 @@ VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
 
 endif
 
+# RTL only: number of state machines to build (default 2, the taped out configuration)
+ifdef NUM_SM
+COMPILE_ARGS    += -DPG_NUM_SM=$(NUM_SM)
+endif
+
 # Allow sharing configuration between design and testbench via `include`:
 COMPILE_ARGS 		+= -I$(SRC_DIR)
 

@@ -11,29 +11,13 @@ Polyglot is a reprogrammable protocol emulator for the Jane Street Protocol Emul
 
 ## Block diagram
 
-```
-            host SPI (ui_in[2:0], uo_out[7])
-                         |
-                 +-------v--------+
-                 | register file  |----> program memory (64 x 16 bit)
-                 +---+---+---+----+             | | | |
-                     |   |   |                  v v v v
-     TX/RX FIFOs  +--v---v---v---v--+    +-------------------+
-     (4 + 4 deep, | SM0  SM1  SM2  SM3 |<-->| 8 shared IRQ flags |
-     joinable,    | each with CRC unit |    +-------------------+
-     chainable)   +--------+----------+
-                           |
-                  32 bit virtual GPIO space
-        +---------+---------+---------+------------+
-        | G0-G7   | G8-G14  | G16-G20 | G24-G31    |
-        | uio     | uo_out  | ui_in   | internal   |
-        | bidir   | outputs | inputs  | link lines |
-        +---------+---------+---------+------------+
-```
+![Polyglot block diagram](polyglot_block.svg)
+
+The diagram shows the full four state machine configuration. The number of state machines is the `NUM_SM` parameter of the top module (1 to 4). The taped out build uses `NUM_SM = 2`; see "Why two state machines on silicon" below.
 
 ## Programmable state machines
 
-Four identical state machines (SMs) run programs from a shared 64 entry program memory. The instruction set follows the RP2040 PIO instruction set, which is a proven fit for bit banging protocols, plus extensions in encodings that PIO leaves reserved.
+Up to four identical state machines (SMs) run programs from a shared 64 entry program memory. The instruction set follows the RP2040 PIO instruction set, which is a proven fit for bit banging protocols, plus extensions in encodings that PIO leaves reserved.
 
 Each SM has
 1. A 5 bit program counter that runs inside a 32 instruction window. A per SM PROG_BASE register places that window anywhere in the 64 entry memory, so programs are position independent and four programs can be resident at once.
@@ -115,6 +99,9 @@ Global registers
 | 0x09 | PAD_OE | R | output enable of G0 to G31 |
 | 0x0A | PAD_IN | R | input value of G0 to G31 as the SMs see it |
 | 0x0B | CHAIN | RW | SM n: [4n+2] enable, [4n+1:4n] source SM whose RX FIFO feeds SM n's TX FIFO |
+| 0x0C | CAPS | R | [31:24] program memory depth (64), [23:16] FIFO depth (4), [7:0] number of SMs |
+
+Register blocks of SMs that are not built read as 0 and ignore writes, and their CTRL bits read as 0, so software can find the SM count from CAPS or by writing 0xF to CTRL and reading it back.
 
 Per SM registers, base 0x10 + 0x10 x n
 
@@ -142,3 +129,9 @@ Per SM registers, base 0x10 + 0x10 x n
 4. Instructions run through OUT EXEC, MOV EXEC or the INSTR register do not advance the PC.
 5. If two SMs write the same pin in the same cycle, the higher numbered SM wins. Inside one SM, side-set wins over OUT, SET and MOV.
 6. The CRC unit updates only on 1 bit IN or OUT operations, which is how serial protocols send bits.
+
+## Why two state machines on silicon
+
+The first complete build had four state machines. Synthesis with Tiny Tapeout's default delay oriented script came out at 1.12 mm2 of cells, mostly buffers, so global placement failed at 102% utilization. With an area oriented script (`SYNTH_STRATEGY` = `AREA 0` in `src/config.json`) the cells fit at 53% utilization, but global routing overflowed. Metal3 demand reached 104% of capacity and detailed routing failed. IHP CMOS5L gives Tiny Tapeout designs three signal routing layers (Metal2 to Metal4), and a design built from barrel shifters, rotators and wide multiplexers needs far more wiring per cell than typical logic.
+
+Rather than weaken every state machine, the RTL takes the SM count as a parameter and the silicon build uses two. That halves the area to about 320,000 um2 of cells (about 27% utilization) and leaves routing headroom, while keeping every feature: the full instruction set, CRC units, FIFO joining and chaining, link lines and relocatable programs. Two SMs still cover a full duplex UART, a protocol bridge with no host traffic, and a transmitter plus receiver self test over the link lines. The same test suite passes for `NUM_SM = 2` and `NUM_SM = 4` (`make NUM_SM=4` in `test/`).

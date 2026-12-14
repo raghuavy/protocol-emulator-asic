@@ -4,7 +4,7 @@ This file is used to generate your project datasheet.
 
 ## How it works
 
-Polyglot is a reprogrammable protocol emulator. Four programmable state machines (SMs) share a 64 instruction program memory and a 32 pin virtual GPIO space. Each SM runs a tiny program that toggles and samples pins with cycle exact timing, so UART, SPI, I2C and protocols that did not exist when the chip was made are all just programs.
+Polyglot is a reprogrammable protocol emulator. Two programmable state machines (SMs) share a 64 instruction program memory and a 32 pin virtual GPIO space. The RTL scales to four SMs with a parameter; this chip is built with two so it routes comfortably. Each SM runs a tiny program that toggles and samples pins with cycle exact timing, so UART, SPI, I2C and protocols that did not exist when the chip was made are all just programs.
 
 The instruction set follows the RP2040 PIO (JMP, WAIT, IN, OUT, PUSH, PULL, MOV, IRQ, SET, with side-set and delays). Polyglot adds three things on top.
 

@@ -22,6 +22,11 @@ F_SYS = 1e9 / CLK_NS
 PROGS = load_programs("protocols.pg")
 
 
+async def num_sm(h):
+    """Number of state machines in this build, from the CAPS register."""
+    return (await h.rd(0x0C)) & 0xFF
+
+
 async def put_flow(h, sm, words, depth=4):
     """Push words, waiting for FIFO space so nothing is dropped."""
     for w in words:
@@ -36,10 +41,21 @@ async def test_host_registers(dut):
     """Host SPI reads the ID, round trips registers, and writes program memory."""
     h, _ = await start(dut)
     assert await h.rd(pgl.ID) == pgl.CHIP_ID
-    await h.wr(pgl.sm_reg(2, pgl.CLKDIV), 0x1234_5600)
-    assert await h.rd(pgl.sm_reg(2, pgl.CLKDIV)) == 0x1234_5600
-    await h.wr(pgl.sm_reg(3, pgl.PINCTRL), 0xDEAD_BEEF)
-    assert await h.rd(pgl.sm_reg(3, pgl.PINCTRL)) == 0xDEAD_BEEF
+    n = await num_sm(h)
+    assert 1 <= n <= 4
+    assert (await h.rd(0x0C)) >> 24 == 64      # CAPS: program memory depth
+    last = n - 1
+    await h.wr(pgl.sm_reg(last, pgl.CLKDIV), 0x1234_5600)
+    assert await h.rd(pgl.sm_reg(last, pgl.CLKDIV)) == 0x1234_5600
+    await h.wr(pgl.sm_reg(0, pgl.PINCTRL), 0xDEAD_BEEF)
+    assert await h.rd(pgl.sm_reg(0, pgl.PINCTRL)) == 0xDEAD_BEEF
+    # SM slots that are not built read as zero and ignore writes and enables
+    for absent in range(n, 4):
+        await h.wr(pgl.sm_reg(absent, pgl.CLKDIV), 0x5555_5500)
+        assert await h.rd(pgl.sm_reg(absent, pgl.CLKDIV)) == 0
+    await h.wr(pgl.CTRL, 0xF)
+    assert await h.rd(pgl.CTRL) == (1 << n) - 1
+    await h.wr(pgl.CTRL, 0)
     await h.wr(pgl.INSTR_ADDR, 60)
     await h.wr(pgl.INSTR_DATA, 0xE001, 0xE002, 0xE003)
     assert await h.rd(pgl.INSTR_ADDR) == 63
@@ -141,7 +157,7 @@ async def test_i2c_controller(dut):
     p = PROGS["i2c_master"]
     sda, scl = pgl.uio(0), pgl.uio(1)
     tgt = I2cTarget(dut, pins, 0, 1, addr=0x50)
-    sm = 2
+    sm = await num_sm(h) - 1                  # the highest numbered SM
     await h.load(p, 20)
     await h.configure(sm, p, 20, clk_div=pgl.clkdiv(F_SYS, 8 * 1_000_000),
                       shift=pgl.shiftctrl(in_right=False, out_right=False),
@@ -195,7 +211,7 @@ async def test_crc_unit(dut):
     """CRC-32 (LSB first) and CRC-8/SMBus (MSB first) computed by the CRC unit."""
     h, _ = await start(dut)
     p = PROGS["crc_words"]
-    sm = 3
+    sm = await num_sm(h) - 1
     words = [0x04030201, 0xDEADBEEF, 0x00000000, 0x89ABCDEF]
     await h.load(p, 40)
 
@@ -271,19 +287,21 @@ async def test_link_loopback_relocated(dut):
     """UART TX to UART RX over internal link G24, programs loaded at other addresses."""
     h, _ = await start(dut)
     tx, rx = PROGS["uart_tx"], PROGS["uart_rx"]
+    n = await num_sm(h)
+    stx, srx = n - 2, n - 1
     await h.load(tx, 50)
     await h.load(rx, 30)
     l0 = pgl.link(0)
     div = pgl.clkdiv(F_SYS, 8 * 2_500_000)
-    await h.configure(2, tx, 50, clk_div=div, out_base=l0, out_count=1, sideset_base=l0,
+    await h.configure(stx, tx, 50, clk_div=div, out_base=l0, out_count=1, sideset_base=l0,
                       set_base=l0, set_count=1)
-    await h.configure(3, rx, 30, clk_div=div, in_base=l0, jmp_pin=l0)
-    await h.exec(2, pgl.i_set("pins", 1))     # link line idles high before RX starts
-    await h.enable(0b1100)
+    await h.configure(srx, rx, 30, clk_div=div, in_base=l0, jmp_pin=l0)
+    await h.exec(stx, pgl.i_set("pins", 1))   # link line idles high before RX starts
+    await h.enable((1 << stx) | (1 << srx))
     data = [0xC0, 0xFF, 0xEE, 0x42]
-    await h.put(2, *data)
-    await h.wait_rx(3, 4)
-    got = [w >> 24 for w in await h.get(3, 4)]
+    await h.put(stx, *data)
+    await h.wait_rx(srx, 4)
+    got = [w >> 24 for w in await h.get(srx, 4)]
     assert got == data, got
     assert await h.rd(pgl.IRQ) == 0
 
@@ -427,17 +445,17 @@ def _int(h):
         return int(str(v).lower().replace("x", "0").replace("z", "0"), 2)
 
 
-def _snapshot_rtl(top):
+def _snapshot_rtl(top, nsm):
     """Copy RTL state (program memory, config, SM state, FIFOs) into a model Chip."""
-    chip = Chip()
+    chip = Chip(nsm)
     imem = _int(top.imem)
     chip.imem = [(imem >> (16 * k)) & 0xFFFF for k in range(64)]
     chip.en = _int(top.sm_en)
     chip.irq = _int(top.irq_flags)
     chip.gout, chip.goe = _int(top.gpio_out), _int(top.gpio_oe)
     cc = _int(top.chain_cfg)
-    chip.chain = {i: (cc >> (4 * i)) & 3 for i in range(4) if (cc >> (4 * i + 2)) & 1}
-    for i in range(4):
+    chip.chain = {i: (cc >> (4 * i)) & 3 for i in range(nsm) if (cc >> (4 * i + 2)) & 1}
+    for i in range(nsm):
         g = top.g_sm[i]
         u = g.u_sm
         st = chip.sm[i]
@@ -471,7 +489,7 @@ def _compare(top, chip, cycle):
                            ("irq", _int(top.irq_flags), chip.irq)):
         if rtl != mod:
             errs.append("%s rtl=%08x model=%08x" % (name, rtl, mod))
-    for i in range(4):
+    for i in range(chip.num_sm):
         g = top.g_sm[i]
         u = g.u_sm
         st = chip.sm[i]
@@ -507,13 +525,16 @@ def _rand_instr(rng, linear=False):
 async def test_random_lockstep(dut):
     """Random programs and configs on all 4 SMs, compared every cycle with the Python model."""
     top = dut.user_project
-    seeds = [int(s) for s in os.environ.get("PG_SEEDS", ",".join(str(k) for k in range(1, 17))).split(",")]
-    cycles = int(os.environ.get("PG_CYCLES", "800"))
+    seeds = [int(s) for s in os.environ.get("PG_SEEDS", ",".join(str(k) for k in range(1, 25))).split(",")]
+    cycles = int(os.environ.get("PG_CYCLES", "0"))
     total_busy = 0
     cov = {}
     for seed in seeds:
         rng = random.Random(seed)
         h, pins = await start(dut)
+        nsm = await num_sm(h)
+        if not cycles:
+            cycles = 3200 // nsm                 # same SM-cycle budget for every build
         linear = seed % 2 == 0
         bases = [rng.getrandbits(6) for _ in range(4)]
         imem = [_rand_instr(rng, linear) if (linear or rng.random() < 0.9) else rng.getrandbits(16)
@@ -521,20 +542,23 @@ async def test_random_lockstep(dut):
         if linear:
             # plant an IRQ handshake (SM0 irq wait k, SM1 wait 1 irq k) and a blocking push
             k = rng.getrandbits(3)
-            imem[(bases[0] + rng.getrandbits(5)) & 63] = 0xC020 | k
-            imem[(bases[1] + rng.getrandbits(5)) & 63] = 0x20C0 | k
-            imem[(bases[2] + rng.getrandbits(5)) & 63] = 0x8020
-            imem[(bases[3] + rng.getrandbits(5)) & 63] = 0x2040 | rng.getrandbits(3)   # wait 0 irq
-            imem[(bases[3] + rng.getrandbits(5)) & 63] = 0x2000 | rng.getrandbits(5)   # wait 0 gpio
+            b = [bases[j % nsm] for j in range(4)]
+            imem[(b[0] + rng.getrandbits(5)) & 63] = 0xC020 | k
+            imem[(b[1] + rng.getrandbits(5)) & 63] = 0x20C0 | k
+            imem[(b[2] + rng.getrandbits(5)) & 63] = 0x8020
+            imem[(b[3] + rng.getrandbits(5)) & 63] = 0x2040 | rng.getrandbits(3)   # wait 0 irq
+            imem[(b[3] + rng.getrandbits(5)) & 63] = 0x2000 | rng.getrandbits(5)   # wait 0 gpio
             # blocking pulls at the window start, while the TX FIFOs still hold data
-            imem[bases[2]] = 0x80A0                                                   # pull block
-            imem[bases[3]] = 0x80E0                                                   # pull ifempty block
+            imem[b[2]] = 0x80A0                                                       # pull block
+            imem[b[3]] = 0x80E0                                                       # pull ifempty block
             # 1 bit IN and OUT so the CRC units see traffic in both directions
-            imem[(bases[0] + 1) & 63] = 0x4001                                        # in pins, 1
-            imem[(bases[1] + 1) & 63] = 0x6061                                        # out null, 1
+            imem[(b[0] + 1) & 63] = 0x4001                                            # in pins, 1
+            imem[(b[1] + 1) & 63] = 0x6061                                            # out null, 1
+            imem[(b[2] + 2) & 63] = 0x4044                                            # in y, 4
+            imem[(b[3] + 2) & 63] = 0x8000                                            # push noblock
         await h.wr(pgl.INSTR_ADDR, 0)
         await h.wr(pgl.INSTR_DATA, *imem)
-        for i in range(4):
+        for i in range(nsm):
             await h.wr(pgl.sm_reg(i, pgl.CLKDIV),
                        (rng.choice([1, 1, 1, 2, 3]) << 16) | (rng.choice([0, 0, 0x40, 0x80, rng.getrandbits(8)]) << 8))
             ex = rng.getrandbits(32) & 0x7F01F79F
@@ -542,7 +566,7 @@ async def test_random_lockstep(dut):
                 ex = (ex & ~0x1FF80) | (31 << 12)          # wrap 0..31
             await h.wr(pgl.sm_reg(i, pgl.EXECCTRL), ex)
             sc = rng.getrandbits(30) & 0x3FFC0000
-            sc |= (rng.random() < 0.3) << 17 | (rng.random() < 0.3) << 16    # autopull, autopush
+            sc |= (rng.random() < 0.3) << 17 | (rng.random() < 0.15) << 16   # autopull, autopush
             await h.wr(pgl.sm_reg(i, pgl.SHIFTCTRL), sc)
             await h.wr(pgl.sm_reg(i, pgl.PINCTRL), rng.getrandbits(32))
             await h.wr(pgl.sm_reg(i, pgl.CRC_POLY), rng.getrandbits(32))
@@ -550,13 +574,13 @@ async def test_random_lockstep(dut):
             await h.wr(pgl.sm_reg(i, pgl.CRC_VAL), rng.getrandbits(32))
             await h.wr(pgl.sm_reg(i, pgl.PROG_BASE), bases[i])
             await h.put(i, *[rng.getrandbits(32) for _ in range(4)])
-        perm = list(range(4))
+        perm = list(range(nsm))
         rng.shuffle(perm)
-        await h.wr(pgl.CHAIN, pgl.chain({d: perm[d] for d in range(4) if rng.random() < 0.6}))
+        await h.wr(pgl.CHAIN, pgl.chain({d: perm[d] for d in range(nsm) if rng.random() < 0.6}))
         await h.wr(pgl.CTRL, 0xFFF)            # enable + restart all
         await ClockCycles(dut.clk, 8)
         await FallingEdge(dut.clk)
-        chip = _snapshot_rtl(top)
+        chip = _snapshot_rtl(top, nsm)
         busy = 0
         for cyc in range(cycles):
             # RTL state here is the state after the last rising edge, same as the model
@@ -567,12 +591,12 @@ async def test_random_lockstep(dut):
             chip.step(_int(top.pins_in))        # model: one rising edge
             await FallingEdge(dut.clk)          # RTL: one rising edge
             _compare(top, chip, cyc)
-            busy += sum(1 for st in chip.sm if not st.stalled and (chip.en >> chip.sm.index(st)) & 1)
+            busy += sum(1 for j, st in enumerate(chip.sm) if not st.stalled and (chip.en >> j) & 1)
         dut._log.info("seed %d: %d cycles in lockstep, %d SM-cycles not stalled", seed, cycles, busy)
         total_busy += busy
         for k, v in chip.cov.items():
             cov[k] = cov.get(k, 0) + v
-    assert total_busy > len(seeds) * cycles // 2, "random programs stalled too much to be useful"
+    assert total_busy > len(seeds) * cycles * nsm // 8, "random programs stalled too much to be useful"
     # functional coverage: every instruction variant that is not reserved
     want = set()
     for c in range(8):
