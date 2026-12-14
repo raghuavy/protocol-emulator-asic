@@ -1,0 +1,120 @@
+; Copyright (c) 2026 Avyukt Raghuvanshi
+; SPDX-License-Identifier: Apache-2.0
+;
+; Polyglot example protocol programs. Assemble with sw/pgasm.py.
+; The host library (sw/polyglot.py) shows the register settings each needs.
+
+; ---------------------------------------------------------------------------
+; UART transmitter, 8N1, LSB first. 8 SM cycles per bit, so
+; CLKDIV = f_sys / (8 * baud). OUT pin and side-set pin are the TX line.
+; Set SHIFTCTRL out_right = 1. The line idles high once the SM starts.
+; ---------------------------------------------------------------------------
+.program uart_tx
+.side_set 1 opt
+    pull            side 1 [7]  ; stop bit / idle high, wait for a byte
+    set x, 7        side 0 [7]  ; start bit, 8 cycles
+bitloop:
+    out pins, 1                 ; data bit
+    jmp x-- bitloop        [6]  ; 8 cycles per bit
+
+; ---------------------------------------------------------------------------
+; UART receiver, 8N1. IN pin and JMP pin are the RX line, same 8x clock.
+; With in_right = 1 the received byte lands in bits [31:24] of the word.
+; A framing error raises IRQ flag (4 + SM number) instead of pushing.
+; ---------------------------------------------------------------------------
+.program uart_rx
+start:
+    wait 0 pin 0                ; wait for the start bit
+    set x, 7               [10] ; move to the middle of data bit 0
+bitloop:
+    in pins, 1                  ; sample
+    jmp x-- bitloop        [6]  ; 8 cycles per bit
+    jmp pin good_stop           ; stop bit must be high
+    irq 4 rel                   ; framing error flag
+    wait 1 pin 0                ; wait for the line to idle
+    jmp start
+good_stop:
+    push                        ; deliver the byte
+
+; ---------------------------------------------------------------------------
+; SPI controller, mode 0 (CPOL 0, CPHA 0), MSB first.
+; OUT pin = MOSI, IN pin = MISO, side-set pin = SCK. Use autopull and
+; autopush with threshold 8, shift left both ways. Put bytes in bits
+; [31:24] of each TX word, read bytes from bits [7:0] of each RX word.
+; One SCK period = 4 SM cycles.
+; ---------------------------------------------------------------------------
+.program spi_mode0
+.side_set 1
+    out pins, 1     side 0 [1]  ; change MOSI while SCK is low
+    in pins, 1      side 1 [1]  ; sample MISO as SCK rises
+
+; ---------------------------------------------------------------------------
+; I2C controller, open drain through PINDIRS (pin outputs held at 0).
+; SDA = SET, OUT, IN and JMP pin. SCL = side-set pin (side-set drives
+; PINDIRS, so side 1 pulls SCL low and side 0 releases it).
+; Shift left both ways, no autopush or autopull. 8 SM cycles per bit,
+; so CLKDIV = f_sys / (8 * f_scl).
+;
+; Every TX FIFO word is one command. Bits [31:27] hold the handler
+; address (OUT PC dispatches on them):
+;   do_start   START or repeated START
+;   do_write   bits [26:19] = byte. A NACK raises IRQ flag (0 + SM number)
+;   do_read    bit [26] = 1 to NACK (last byte). The byte is pushed to RX
+;   do_stop    STOP
+; ---------------------------------------------------------------------------
+.program i2c_master
+.side_set 1 opt pindirs
+nack:
+    irq 0 rel                    ; target did not ACK, flag it, then dispatch
+public dispatch:
+.wrap_target
+    pull                         ; wait for a command
+    out pc, 5                    ; jump to its handler
+public do_start:
+    set pindirs, 0         [3]   ; release SDA (SCL may still be low)
+    nop             side 0 [7]   ; release SCL
+    set pindirs, 1         [7]   ; SDA falls while SCL is high
+    jmp dispatch    side 1 [3]   ; SCL low
+public do_stop:
+    set pindirs, 1  side 1 [3]   ; SDA low while SCL is low
+    nop             side 0 [7]   ; SCL high
+    set pindirs, 0         [7]   ; SDA rises while SCL is high
+    jmp dispatch
+public do_read:
+    mov osr, ~osr                ; OUT PINDIRS then drives the ACK low unless NACK was asked
+    set x, 7
+rbit:
+    in pins, 1      side 0 [3]   ; SCL high, sample SDA
+    jmp x-- rbit    side 1 [3]   ; SCL low, target shifts
+    out pindirs, 1         [3]   ; ACK (low) or NACK (released)
+    nop             side 0 [3]   ; SCL high, target samples the ACK
+    push            side 1 [3]   ; SCL low, byte to the host
+    set pindirs, 0               ; release SDA
+    jmp dispatch
+public do_write:
+    mov osr, ~osr                ; PINDIRS = 1 drives a 0, so send the inverted byte
+    set x, 7
+wbit:
+    out pindirs, 1         [1]   ; data bit while SCL is low
+    nop             side 0 [3]   ; SCL high, target samples
+    jmp x-- wbit    side 1 [1]   ; SCL low
+    set pindirs, 0         [1]   ; release SDA for the ACK
+    nop             side 0 [3]   ; SCL high
+    jmp pin nack    side 1       ; SCL low. SDA still high means NACK
+.wrap                            ; ACK: back to dispatch
+
+; ---------------------------------------------------------------------------
+; CRC calculator. Runs every bit of each 32 bit TX word through the CRC
+; unit (OUT NULL still feeds the CRC) and pushes the running CRC. No pins.
+; Set CRC_CTRL src = OUT. Shows MOV from CRC, an ISA extension.
+; ---------------------------------------------------------------------------
+.program crc_words
+.wrap_target
+    pull
+    set x, 31
+bits:
+    out null, 1
+    jmp x-- bits
+    mov isr, crc
+    push
+.wrap

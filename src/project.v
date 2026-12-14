@@ -1,27 +1,463 @@
 /*
- * Copyright (c) 2024 Your Name
+ * Copyright (c) 2026 Avyukt Raghuvanshi
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Polyglot: a reprogrammable protocol emulator.
+ *
+ * Four PIO style state machines share a 64 x 16 bit program memory, eight
+ * IRQ flags and a 32 bit virtual GPIO space. Each SM has a 4+4 entry FIFO
+ * pair (joinable into one 8 entry FIFO), a programmable CRC unit, and its
+ * TX FIFO can be fed straight from another SM's RX FIFO (FIFO chaining).
+ * A host configures everything over SPI. See docs/architecture.md.
+ *
+ * Pins
+ *   ui_in[0]    host SCK          ui_in[7:3]  G16..G20 (inputs)
+ *   ui_in[1]    host CS_N         uo_out[6:0] G8..G14  (outputs)
+ *   ui_in[2]    host MOSI         uo_out[7]   host MISO
+ *   uio[7:0]    G0..G7 (bidirectional)
+ *   G24..G31    internal link lines between SMs (not bonded out)
  */
 
 `default_nettype none
 
-module tt_um_example (
-    input  wire [7:0] ui_in,    // Dedicated inputs
-    output wire [7:0] uo_out,   // Dedicated outputs
-    input  wire [7:0] uio_in,   // IOs: Input path
-    output wire [7:0] uio_out,  // IOs: Output path
-    output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
-    input  wire       ena,      // always 1 when the design is powered, so you can ignore it
-    input  wire       clk,      // clock
-    input  wire       rst_n     // reset_n - low to reset
+module tt_um_raghuavy_polyglot (
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe,
+    input  wire       ena,
+    input  wire       clk,
+    input  wire       rst_n
 );
 
-  // All output pins must be assigned. If not used, assign to 0.
-  assign uo_out  = ui_in + uio_in;  // Example: ou_out is the sum of ui_in and uio_in
-  assign uio_out = 0;
-  assign uio_oe  = 0;
+  localparam [31:0] CHIP_ID = 32'h5047_4C54;  // "PGLT"
 
-  // List all unused inputs to prevent warnings
-  wire _unused = &{ena, clk, rst_n, 1'b0};
+  // ---------------------------------------------------------------------------
+  // Pad input synchronizers
+  // ---------------------------------------------------------------------------
+  reg [7:0] uio_s1, uio_s2;
+  reg [4:0] ui_s1, ui_s2;
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      uio_s1 <= 8'd0; uio_s2 <= 8'd0;
+      ui_s1  <= 5'd0; ui_s2  <= 5'd0;
+    end else begin
+      uio_s1 <= uio_in;      uio_s2 <= uio_s1;
+      ui_s1  <= ui_in[7:3];  ui_s2  <= ui_s1;
+    end
+  end
+
+  reg  [31:0] gpio_out;
+  reg  [31:0] gpio_oe;
+
+  wire [31:0] pins_in = {gpio_out[31:24],   // G24..G31 internal links
+                         3'b000,            // G21..G23
+                         ui_s2,             // G16..G20
+                         1'b0,              // G15
+                         gpio_out[14:8],    // G8..G14 read back outputs
+                         uio_s2};           // G0..G7
+
+  // ---------------------------------------------------------------------------
+  // Host SPI port and register bus
+  // ---------------------------------------------------------------------------
+  wire [6:0]  bus_addr;
+  wire [31:0] bus_wdata;
+  wire        bus_wr, bus_rd, bus_rd_ack;
+  reg  [31:0] bus_rdata;
+  wire        host_miso;
+
+  pg_host_spi u_host (
+      .clk    (clk),
+      .rst_n  (rst_n),
+      .sck_in (ui_in[0]),
+      .csn_in (ui_in[1]),
+      .mosi_in(ui_in[2]),
+      .miso   (host_miso),
+      .addr   (bus_addr),
+      .wdata  (bus_wdata),
+      .wr_stb (bus_wr),
+      .rd_stb (bus_rd),
+      .rd_ack (bus_rd_ack),
+      .rdata  (bus_rdata)
+  );
+
+  wire        is_glob  = (bus_addr[6:4] == 3'd0);
+  wire        is_sm    = (bus_addr[6:4] != 3'd0) && (bus_addr[6:4] <= 3'd4);
+  wire [1:0]  sm_sel   = bus_addr[5:4] - 2'd1;   // 0x1n..0x4n -> SM0..SM3
+  wire [3:0]  reg_off  = bus_addr[3:0];
+
+  // ---------------------------------------------------------------------------
+  // Global registers
+  // ---------------------------------------------------------------------------
+  reg  [3:0]  sm_en;
+  reg  [3:0]  sm_restart;
+  reg  [3:0]  clkdiv_restart;
+  reg  [7:0]  irq_flags;
+  reg  [5:0]  instr_ptr;
+  reg  [15:0] chain_cfg;
+  reg  [1023:0] imem;   // 64 x 16 bit program memory, entry n at [16n+15:16n]
+
+  wire [7:0]  sm_irq_set [0:3];
+  wire [7:0]  sm_irq_clr [0:3];
+
+  wire g_wr = bus_wr && is_glob;
+  wire [7:0] host_irq_clr   = (g_wr && reg_off == 4'h4) ? bus_wdata[7:0] : 8'd0;
+  wire [7:0] host_irq_force = (g_wr && reg_off == 4'h5) ? bus_wdata[7:0] : 8'd0;
+  wire       imem_wr        = g_wr && (reg_off == 4'h7);
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      sm_en          <= 4'd0;
+      sm_restart     <= 4'd0;
+      clkdiv_restart <= 4'd0;
+      instr_ptr      <= 6'd0;
+      chain_cfg      <= 16'd0;
+      irq_flags      <= 8'd0;
+      imem           <= 1024'd0;
+    end else begin
+      sm_restart     <= 4'd0;
+      clkdiv_restart <= 4'd0;
+      if (g_wr && reg_off == 4'h1) begin
+        sm_en          <= bus_wdata[3:0];
+        sm_restart     <= bus_wdata[7:4];
+        clkdiv_restart <= bus_wdata[11:8];
+      end
+      if (g_wr && reg_off == 4'h6) instr_ptr <= bus_wdata[5:0];
+      if (imem_wr) begin
+        imem[16*instr_ptr +: 16] <= bus_wdata[15:0];
+        instr_ptr       <= instr_ptr + 6'd1;
+      end
+      if (g_wr && reg_off == 4'hB) chain_cfg <= bus_wdata[15:0] & 16'h7777;
+      irq_flags <= (irq_flags & ~(host_irq_clr | sm_irq_clr[0] | sm_irq_clr[1] |
+                                  sm_irq_clr[2] | sm_irq_clr[3]))
+                 | host_irq_force | sm_irq_set[0] | sm_irq_set[1]
+                 | sm_irq_set[2] | sm_irq_set[3];
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Per SM blocks
+  // ---------------------------------------------------------------------------
+  // Cross SM wiring for FIFO chaining
+  wire [3:0]   hrx_empty;           // host side RX empty (what a host read would see)
+  wire [127:0] hrx_data;            // host side RX head data
+  wire [3:0]   htx_full;            // host side TX full
+  wire [3:0]   chain_xfer;          // SM n TX FIFO takes a word from its chain source
+  wire [3:0]   chain_pop;           // SM m RX FIFO gives a word to a chained SM
+
+  wire [127:0] sm_out_mask, sm_out_val, sm_dir_mask, sm_dir_val;
+  wire [127:0] sm_rdata;            // per SM register read data
+  wire [3:0]   sm_rx_full_f, sm_rx_empty_f, sm_tx_full_f, sm_tx_empty_f;
+  wire [15:0]  sm_tx_lvl, sm_rx_lvl;
+
+  genvar i;
+  generate
+    for (i = 0; i < 4; i = i + 1) begin : g_sm
+      // ------------------------------------------------ config registers
+      reg [15:0] div_int;
+      reg [7:0]  div_frac;
+      reg        side_en, side_pindir, status_sel;
+      reg [4:0]  jmp_pin, wrap_top, wrap_bottom;
+      reg [3:0]  status_n;
+      reg        fjoin_rx, fjoin_tx, out_shiftdir, in_shiftdir, autopull, autopush;
+      reg [4:0]  pull_thresh, push_thresh;
+      reg [31:0] pinctrl;
+      reg [31:0] crc_poly;
+      reg        crc_en, crc_src, crc_dir;
+      reg [4:0]  crc_width_m1;
+      reg [5:0]  prog_base;
+      reg        fifo_clear;
+
+      wire sel   = is_sm && (sm_sel == i);
+      wire wr    = bus_wr && sel;
+      wire chain_en  = chain_cfg[4*i+2];
+      wire [1:0] chain_src = chain_cfg[4*i+1:4*i];
+
+      always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+          div_int      <= 16'd1;
+          div_frac     <= 8'd0;
+          side_en      <= 1'b0;
+          side_pindir  <= 1'b0;
+          jmp_pin      <= 5'd0;
+          wrap_top     <= 5'd31;
+          wrap_bottom  <= 5'd0;
+          status_sel   <= 1'b0;
+          status_n     <= 4'd0;
+          fjoin_rx     <= 1'b0;
+          fjoin_tx     <= 1'b0;
+          pull_thresh  <= 5'd0;
+          push_thresh  <= 5'd0;
+          out_shiftdir <= 1'b1;
+          in_shiftdir  <= 1'b1;
+          autopull     <= 1'b0;
+          autopush     <= 1'b0;
+          pinctrl      <= 32'h1400_0000;   // SET_COUNT = 5
+          crc_poly     <= 32'd0;
+          crc_en       <= 1'b0;
+          crc_src      <= 1'b0;
+          crc_dir      <= 1'b0;
+          crc_width_m1 <= 5'd31;
+          prog_base    <= 6'd0;
+          fifo_clear   <= 1'b0;
+        end else begin
+          fifo_clear <= 1'b0;
+          if (wr) begin
+            case (reg_off)
+              4'h2: begin div_int <= bus_wdata[31:16]; div_frac <= bus_wdata[15:8]; end
+              4'h3: begin
+                side_en     <= bus_wdata[30];
+                side_pindir <= bus_wdata[29];
+                jmp_pin     <= bus_wdata[28:24];
+                wrap_top    <= bus_wdata[16:12];
+                wrap_bottom <= bus_wdata[11:7];
+                status_sel  <= bus_wdata[4];
+                status_n    <= bus_wdata[3:0];
+              end
+              4'h4: begin
+                fjoin_rx     <= bus_wdata[31];
+                fjoin_tx     <= bus_wdata[30];
+                pull_thresh  <= bus_wdata[29:25];
+                push_thresh  <= bus_wdata[24:20];
+                out_shiftdir <= bus_wdata[19];
+                in_shiftdir  <= bus_wdata[18];
+                autopull     <= bus_wdata[17];
+                autopush     <= bus_wdata[16];
+                fifo_clear   <= 1'b1;            // changing the FIFO setup empties them
+              end
+              4'h5: pinctrl <= bus_wdata;
+              4'h7: crc_poly <= bus_wdata;
+              4'h8: begin
+                crc_en       <= bus_wdata[0];
+                crc_src      <= bus_wdata[1];
+                crc_dir      <= bus_wdata[2];
+                crc_width_m1 <= bus_wdata[12:8];
+              end
+              4'hC: prog_base <= bus_wdata[5:0];
+              default: ;
+            endcase
+          end
+        end
+      end
+
+      // ------------------------------------------------ FIFOs (join + chain)
+      wire        f0_push, f0_pop, f0_full, f0_empty;
+      wire        f1_push, f1_pop, f1_full, f1_empty;
+      wire [31:0] f0_wdata, f1_wdata, f0_rdata, f1_rdata;
+      wire [2:0]  f0_level, f1_level;
+
+      wire        sm_tx_pop, sm_rx_push;
+      wire [31:0] sm_rx_wdata;
+
+      // Host side TX input: host writes, or the chain source's RX head
+      wire        host_tx_wr   = wr && (reg_off == 4'h0) && !chain_en;
+      wire        tx_in_push   = chain_en ? chain_xfer[i] : host_tx_wr;
+      wire [31:0] tx_in_data   = chain_en ? hrx_data[32*chain_src +: 32] : bus_wdata;
+      wire        host_rx_rd   = bus_rd_ack && sel && (reg_off == 4'h1);
+      wire        rx_out_pop   = host_rx_rd || chain_pop[i];
+
+      // join_tx: host -> F1 -> F0 -> SM     join_rx: SM -> F0 -> F1 -> host
+      wire xfer_jt = fjoin_tx && !f1_empty && !f0_full;
+      wire xfer_jr = fjoin_rx && !fjoin_tx && !f0_empty && !f1_full;
+
+      assign f0_push  = fjoin_rx && !fjoin_tx ? sm_rx_push : (fjoin_tx ? xfer_jt : tx_in_push);
+      assign f0_wdata = fjoin_rx && !fjoin_tx ? sm_rx_wdata : (fjoin_tx ? f1_rdata : tx_in_data);
+      assign f0_pop   = fjoin_rx && !fjoin_tx ? xfer_jr : sm_tx_pop;
+
+      assign f1_push  = fjoin_tx ? tx_in_push : (fjoin_rx ? xfer_jr : sm_rx_push);
+      assign f1_wdata = fjoin_tx ? tx_in_data : (fjoin_rx ? f0_rdata : sm_rx_wdata);
+      assign f1_pop   = fjoin_tx ? xfer_jt : rx_out_pop;
+
+      pg_fifo u_f0 (.clk(clk), .rst_n(rst_n), .clear(fifo_clear),
+                    .push(f0_push), .wdata(f0_wdata), .pop(f0_pop),
+                    .rdata(f0_rdata), .full(f0_full), .empty(f0_empty), .level(f0_level));
+      pg_fifo u_f1 (.clk(clk), .rst_n(rst_n), .clear(fifo_clear),
+                    .push(f1_push), .wdata(f1_wdata), .pop(f1_pop),
+                    .rdata(f1_rdata), .full(f1_full), .empty(f1_empty), .level(f1_level));
+
+      wire        jr = fjoin_rx && !fjoin_tx;
+      wire        sm_tx_empty = jr ? 1'b1 : f0_empty;
+      wire [31:0] sm_tx_data  = f0_rdata;
+      wire        sm_rx_full  = fjoin_tx ? 1'b1 : (jr ? f0_full : f1_full);
+      wire [3:0]  tx_level    = fjoin_tx ? ({1'b0, f0_level} + {1'b0, f1_level}) :
+                                (jr ? 4'd0 : {1'b0, f0_level});
+      wire [3:0]  rx_level    = jr ? ({1'b0, f0_level} + {1'b0, f1_level}) :
+                                (fjoin_tx ? 4'd0 : {1'b0, f1_level});
+
+      assign hrx_empty[i]       = fjoin_tx ? 1'b1 : f1_empty;
+      assign hrx_data[32*i+:32] = f1_rdata;
+      assign htx_full[i]        = jr ? 1'b1 : (fjoin_tx ? f1_full : f0_full);
+      assign chain_xfer[i]      = chain_en && !hrx_empty[chain_src] && !htx_full[i];
+      assign chain_pop[i]       = (chain_xfer[0] && chain_cfg[1:0]   == i) ||
+                                  (chain_xfer[1] && chain_cfg[5:4]   == i) ||
+                                  (chain_xfer[2] && chain_cfg[9:8]   == i) ||
+                                  (chain_xfer[3] && chain_cfg[13:12] == i);
+
+      // Host visible FIFO status
+      assign sm_rx_full_f[i]  = fjoin_tx ? 1'b0 : (jr ? (f0_full && f1_full) : f1_full);
+      assign sm_rx_empty_f[i] = hrx_empty[i];
+      assign sm_tx_full_f[i]  = htx_full[i];
+      assign sm_tx_empty_f[i] = fjoin_tx ? (f0_empty && f1_empty) : (jr ? 1'b1 : f0_empty);
+      assign sm_tx_lvl[4*i+:4] = tx_level;
+      assign sm_rx_lvl[4*i+:4] = rx_level;
+
+      // ------------------------------------------------ state machine
+      wire [4:0]  pc;
+      wire [5:0]  fetch_addr = prog_base + {1'b0, pc};
+      wire [31:0] crc_val, x_out, y_out;
+      wire        stalled;
+      wire        host_exec = wr && (reg_off == 4'h6);
+      wire        host_crc_wr = wr && (reg_off == 4'h9);
+
+      pg_sm #(.SM_ID(i)) u_sm (
+          .clk            (clk),
+          .rst_n          (rst_n),
+          .enable         (sm_en[i]),
+          .restart        (sm_restart[i]),
+          .clkdiv_restart (clkdiv_restart[i]),
+          .div_int        (div_int),
+          .div_frac       (div_frac),
+          .side_en        (side_en),
+          .side_pindir    (side_pindir),
+          .jmp_pin        (jmp_pin),
+          .wrap_top       (wrap_top),
+          .wrap_bottom    (wrap_bottom),
+          .status_sel     (status_sel),
+          .status_n       (status_n),
+          .pull_thresh    (pull_thresh),
+          .push_thresh    (push_thresh),
+          .out_shiftdir   (out_shiftdir),
+          .in_shiftdir    (in_shiftdir),
+          .autopull       (autopull),
+          .autopush       (autopush),
+          .sideset_count  (pinctrl[31:29]),
+          .set_count      (pinctrl[28:26]),
+          .out_count      (pinctrl[25:20]),
+          .in_base        (pinctrl[19:15]),
+          .sideset_base   (pinctrl[14:10]),
+          .set_base       (pinctrl[9:5]),
+          .out_base       (pinctrl[4:0]),
+          .crc_en         (crc_en),
+          .crc_src        (crc_src),
+          .crc_dir        (crc_dir),
+          .crc_width_m1   (crc_width_m1),
+          .crc_poly       (crc_poly),
+          .host_crc_wr    (host_crc_wr),
+          .host_crc_wdata (bus_wdata),
+          .crc_val        (crc_val),
+          .pc             (pc),
+          .fetched_instr  (imem[16*fetch_addr +: 16]),
+          .host_exec      (host_exec),
+          .host_exec_instr(bus_wdata[15:0]),
+          .pins_in        (pins_in),
+          .out_mask       (sm_out_mask[32*i+:32]),
+          .out_val        (sm_out_val[32*i+:32]),
+          .dir_mask       (sm_dir_mask[32*i+:32]),
+          .dir_val        (sm_dir_val[32*i+:32]),
+          .tx_empty       (sm_tx_empty),
+          .tx_data        (sm_tx_data),
+          .tx_level       (tx_level),
+          .tx_pop         (sm_tx_pop),
+          .rx_full        (sm_rx_full),
+          .rx_level       (rx_level),
+          .rx_push        (sm_rx_push),
+          .rx_data        (sm_rx_wdata),
+          .irq_flags      (irq_flags),
+          .irq_set        (sm_irq_set[i]),
+          .irq_clr        (sm_irq_clr[i]),
+          .stalled        (stalled),
+          .x_out          (x_out),
+          .y_out          (y_out)
+      );
+
+      // ------------------------------------------------ register read mux
+      reg [31:0] rd;
+      always @* begin
+        case (reg_off)
+          4'h1: rd = hrx_empty[i] ? 32'd0 : f1_rdata;
+          4'h2: rd = {div_int, div_frac, 8'd0};
+          4'h3: rd = {stalled, side_en, side_pindir, jmp_pin, 7'd0, wrap_top,
+                      wrap_bottom, 2'd0, status_sel, status_n};
+          4'h4: rd = {fjoin_rx, fjoin_tx, pull_thresh, push_thresh, out_shiftdir,
+                      in_shiftdir, autopull, autopush, 16'd0};
+          4'h5: rd = pinctrl;
+          4'h6: rd = {27'd0, pc};
+          4'h7: rd = crc_poly;
+          4'h8: rd = {19'd0, crc_width_m1, 5'd0, crc_dir, crc_src, crc_en};
+          4'h9: rd = crc_val;
+          4'hA: rd = x_out;
+          4'hB: rd = y_out;
+          4'hC: rd = {26'd0, prog_base};
+          default: rd = 32'd0;
+        endcase
+      end
+      assign sm_rdata[32*i+:32] = rd;
+    end
+  endgenerate
+
+  // ---------------------------------------------------------------------------
+  // Pin output registers (higher numbered SM wins on conflicts)
+  // ---------------------------------------------------------------------------
+  reg [31:0] gout_n, goe_n;
+  integer s;
+  always @* begin
+    gout_n = gpio_out;
+    goe_n  = gpio_oe;
+    for (s = 0; s < 4; s = s + 1) begin
+      gout_n = (gout_n & ~sm_out_mask[32*s+:32]) | (sm_out_val[32*s+:32] & sm_out_mask[32*s+:32]);
+      goe_n  = (goe_n  & ~sm_dir_mask[32*s+:32]) | (sm_dir_val[32*s+:32] & sm_dir_mask[32*s+:32]);
+    end
+  end
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      gpio_out <= 32'd0;
+      gpio_oe  <= 32'd0;
+    end else begin
+      gpio_out <= gout_n;
+      gpio_oe  <= goe_n;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Register read mux
+  // ---------------------------------------------------------------------------
+  wire [31:0] fstat  = {4'd0, sm_tx_empty_f, 4'd0, sm_tx_full_f,
+                        4'd0, sm_rx_empty_f, 4'd0, sm_rx_full_f};
+  wire [31:0] flevel = {sm_rx_lvl[15:12], sm_tx_lvl[15:12], sm_rx_lvl[11:8], sm_tx_lvl[11:8],
+                        sm_rx_lvl[7:4],   sm_tx_lvl[7:4],   sm_rx_lvl[3:0],  sm_tx_lvl[3:0]};
+
+  always @* begin
+    if (is_glob) begin
+      case (reg_off)
+        4'h0: bus_rdata = CHIP_ID;
+        4'h1: bus_rdata = {28'd0, sm_en};
+        4'h2: bus_rdata = fstat;
+        4'h3: bus_rdata = flevel;
+        4'h4: bus_rdata = {24'd0, irq_flags};
+        4'h6: bus_rdata = {26'd0, instr_ptr};
+        4'h8: bus_rdata = gpio_out;
+        4'h9: bus_rdata = gpio_oe;
+        4'hA: bus_rdata = pins_in;
+        4'hB: bus_rdata = {16'd0, chain_cfg};
+        default: bus_rdata = 32'd0;
+      endcase
+    end else if (is_sm) begin
+      bus_rdata = sm_rdata[32*sm_sel+:32];
+    end else begin
+      bus_rdata = 32'd0;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Outputs
+  // ---------------------------------------------------------------------------
+  assign uo_out  = {host_miso, gpio_out[14:8]};
+  assign uio_out = gpio_out[7:0];
+  assign uio_oe  = gpio_oe[7:0];
+
+  wire _unused = &{ena, bus_rd, 1'b0};
 
 endmodule
