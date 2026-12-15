@@ -13,6 +13,13 @@ The instruction set follows the RP2040 PIO, so its ecosystem of programs and the
 3. Internal link lines between state machines, for self test and for layering protocols.
 4. A 64 instruction program memory with a per state machine program base, so programs are relocatable and four can be resident at once.
 
+Version 2 adds four extensions ([spec](docs/extensions.md)).
+
+5. A wire automaton in every state machine: a 16 state table between the shift registers and the pin. CAN, HDLC and USB bit stuffing, NRZI and Manchester run in hardware, and in watch mode it detects pin events such as I2C START and STOP. Tables are compiled from a description (`sw/pgfst.py`) and proved correct by exhaustive search (`sw/pgproof.py`).
+6. Traps. An automaton alarm or a stall timeout sends the program to a handler, so it recovers from stuff errors, bus glitches and hung peers without the host.
+7. Program writes. `mov prog` writes program memory from a program, so the chip loads new protocols over UART or any other interface it speaks.
+8. Seeded chaos. Reproducible bit flips and timing jitter for fault injection testing.
+
 ## Documentation
 
 1. [Architecture, instruction set and register map](docs/architecture.md)
@@ -28,8 +35,10 @@ The instruction set follows the RP2040 PIO, so its ecosystem of programs and the
 | `sw/pgasm.py` | Assembler (pioasm syntax plus the CRC extensions) |
 | `sw/polyglot.py` | Host library, shared by the testbench and the demo board |
 | `sw/programs/protocols.pg` | UART TX and RX, SPI, I2C, WS2812, Manchester, CRC programs |
+| `sw/programs/v2.pg` | CAN TX and RX, I2C target, UART program loader (v2 extensions) |
+| `sw/pgfst.py`, `sw/pgproof.py` | Automaton table compiler and table proofs |
 | `sw/demo_board.py` | MicroPython example for the Tiny Tapeout demo board |
-| `test/` | cocotb tests, bus models and the Python reference model |
+| `test/` | cocotb tests (`test.py`, `test_v2.py`), bus models and the Python reference model |
 
 ## Running the tests
 
@@ -39,7 +48,7 @@ sudo apt install iverilog
 cd test && make
 ```
 
-All 15 tests run in about two minutes. `make NUM_SM=4` runs them on the four state machine build, and `PG_SEEDS=1,2,3 PG_CYCLES=3000 make` changes the random lockstep campaign.
+All 21 tests run in about three minutes. `python3 sw/pgproof.py` runs the table proofs. `make NUM_SM=4` runs them on the four state machine build, and `PG_SEEDS=1,2,3 PG_CYCLES=3000 make` changes the random lockstep campaign.
 
 ## Writing a program
 

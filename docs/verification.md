@@ -8,6 +8,8 @@ This document describes how Polyglot was verified before tapeout. Every test dri
 |---|---|---|
 | Lint | Verilator `-Wall` with no waivers except unused bits | `verilator --lint-only -Wall` |
 | Directed protocol tests | UART TX and RX, SPI, I2C, WS2812, Manchester, CRC, bridging, loopback, FIFO join, IRQ handshakes, all against bus models | `test/test.py` |
+| v2 extension tests | CAN stuffing and CRC, fault injection replay, line codes, I2C target with traps, loading a program over UART | `test/test_v2.py` |
+| Table proofs | Every built in automaton table: decode(encode(x)) = x, run length limits, error detection, FLAG counting, plus mutation scores | `sw/pgproof.py` |
 | Lockstep co-simulation | Every register of all four SMs, the pins, IRQ flags and FIFO levels, compared every cycle with an independent Python model on random programs | `test/pg_model.py`, `test_random_lockstep` |
 | Functional coverage | Every non-reserved instruction variant and key event must be hit by the random runs, or the test fails | `test/output/lockstep_coverage.txt` |
 | Gate level simulation | The directed tests rerun on the synthesized netlist in CI | `gl_test` job |
@@ -37,6 +39,21 @@ Bugs these tests found during development, all in the host library or test code,
 2. The I2C command helper put the NACK flag in the wrong bit, so the controller ACKed the last read byte and the target held SDA low through the STOP. This is the real bus hang that happens on hardware when a controller forgets to NACK.
 3. A test enabled a second SM using the helper that also restarts all SMs in the mask, which re-armed a stalled `irq wait` in the same cycle another SM cleared the flag.
 
+## v2 extension tests
+
+Each test runs both ends of a protocol on the chip, joined by a testbench wire from uo_out[0] to ui_in[3] or by an open drain bus model on the uio pins, and checks the pins against independent Python references.
+
+1. `test_can_stuffing_and_crc_on_chip`. SM0 sends three CAN frames (one with 12 stuff bits). The bits on the wire must equal a reference stuffing of SOF to CRC, every bit 16 cycles wide. SM1 must return the frame bits and a CRC register of 0.
+2. `test_can_fault_injection_replays`. Seeded bit flips on SM0's line. Every corrupted frame must end in a stuff error trap or a nonzero CRC, never in a wrong frame accepted, and every seed must replay to identical results.
+3. `test_line_code_loopback`. USB style stuffing with NRZI, Manchester and differential Manchester, 256 random bits each, round trip through the chip. The wire must match the table run in software at every bit.
+4. `test_i2c_target_with_watch_and_traps`. The chip's I2C controller talks to the chip's I2C target. The target finds START and STOP through the automaton in watch mode and trap handlers. Checked: ACKed writes, a NACK for another address, a repeated START in the middle of a transfer, recovery when the controller dies in the middle of a byte (the timeout trap releases SDA), and a normal write afterwards.
+5. `test_program_arrives_over_uart`. SM0 receives a UART transmitter program over UART and writes it into SM1's window with `mov prog`. SM1, parked on `wait 1 irq 0`, then runs it and sends "OK!".
+6. `test_v2_registers`. Readback of every extension register, the RNG seed rule and the FLAG virtual pins.
+
+## Table proofs
+
+`sw/pgproof.py` builds the product of each encoder and decoder table and explores every reachable state pair, so the results hold for every input sequence, not a sample. It proves 15 properties of the built in tables: the round trip for CAN, HDLC, USB, Manchester and differential Manchester, the maximum run length each encoder can put on the line, that each decoder alarms on the run lengths that are errors, and that the CAN tables set FLAG exactly on data bits. To show the proofs are not vacuous, it flips every bit of every decoder entry, one at a time, and counts how many behaviourally different mutants the proofs reject (CAN 162 of 172, HDLC 134 of 188, USB 158 of 220). The surviving mutants differ only in error paths that valid streams never reach.
+
 ## Lockstep co-simulation
 
 `test/pg_model.py` is a cycle accurate model of the four state machines, the program memory, the FIFOs (including FIFO chaining), the IRQ flags and the pin registers. It was written from `docs/architecture.md` as a separate implementation in Python, not translated from the Verilog.
@@ -52,11 +69,13 @@ CI runs 24 seeds with the same budget of SM cycles for every build (3200 / NUM_S
 
 ## Functional coverage
 
+The model also covers the v2 extensions (automaton in all three modes, traps, program writes with their arbitration, the random generator, bit flips and jitter), and the random programs and registers exercise them.
+
 The lockstep model counts every executed instruction by its behavior selecting field (JMP condition, WAIT source and polarity, IN source, OUT destination, PUSH and PULL flag and block bits, MOV source, destination and operation, IRQ mode, SET destination) and these events: autopull, autopush, side-set, EXEC, CRC update, wrap, delay. The test fails if any required bin is not hit. The counts are written to `test/output/lockstep_coverage.txt`, which CI keeps as an artifact.
 
 ## Gate level simulation
 
-The Tiny Tapeout `gl_test` job reruns `test/test.py` against the gate level netlist produced by the GDS flow, with the IHP cell models. The lockstep test is skipped there because it reads internal registers by name, which do not survive synthesis. Every directed protocol test runs at gate level.
+The Tiny Tapeout `gl_test` job reruns `test/test.py` and `test/test_v2.py` against the gate level netlist produced by the GDS flow, with the IHP cell models. The lockstep test is skipped there because it reads internal registers by name, which do not survive synthesis. Every directed protocol test runs at gate level.
 
 ## What is not verified
 

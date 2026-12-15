@@ -12,6 +12,7 @@ import random
 import sys
 
 import cocotb
+import pytest
 from cocotb.triggers import FallingEdge, Timer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +32,14 @@ CAPS = 0x0C
 
 async def num_sm(h):
     return (await h.rd(CAPS)) & 0xFF
+
+
+async def start2(dut):
+    """start(), skipping the test on a one state machine build."""
+    h, pins = await start(dut)
+    if await num_sm(h) < 2:
+        pytest.skip("needs two state machines")
+    return h, pins
 
 
 def loopback(dut, pins, out_bit=0, ui_bit=3):
@@ -155,7 +164,7 @@ def unpack_rx(words, m):
 @cocotb.test()
 async def test_can_stuffing_and_crc_on_chip(dut):
     """CAN frames: SM0 stuffs and appends CRC-15, SM1 destuffs and checks it, no host help."""
-    h, pins = await start(dut)
+    h, pins = await start2(dut)
     trace = loopback(dut, pins)
     await setup_can(h)
     frames = [(0x123, [0xA5, 0x0F]),
@@ -192,7 +201,7 @@ async def test_can_stuffing_and_crc_on_chip(dut):
 @cocotb.test()
 async def test_can_fault_injection_replays(dut):
     """Seeded bit flips on the CAN line: every corrupted frame is caught, and a seed replays exactly."""
-    h, pins = await start(dut)
+    h, pins = await start2(dut)
     loopback(dut, pins)
     await setup_can(h)
     await h.enable(0b11)
@@ -230,7 +239,7 @@ async def test_can_fault_injection_replays(dut):
 async def test_line_code_loopback(dut):
     """USB style NRZI with stuffing, Manchester and differential Manchester: chip TX to chip RX."""
     from pgasm import assemble_one
-    h, pins = await start(dut)
+    h, pins = await start2(dut)
     trace = loopback(dut, pins)
     tbl = pgfst.builtin_tables()
     tx = assemble_one(".program lc_tx\n    out pins, 1 [7]")
@@ -303,7 +312,7 @@ async def put_flow(h, sm, words, depth=4):
 @cocotb.test()
 async def test_i2c_target_with_watch_and_traps(dut):
     """The chip's I2C controller (SM0) talks to the chip's I2C target (SM1) over a shared bus."""
-    h, pins = await start(dut)
+    h, pins = await start2(dut)
     m, t = V1["i2c_master"], V2["i2c_target"]
     tbl = pgfst.builtin_tables()
     I2cBus(dut, pins, [(0, 1), (2, 3)])
@@ -370,7 +379,7 @@ async def test_i2c_target_with_watch_and_traps(dut):
 @cocotb.test()
 async def test_program_arrives_over_uart(dut):
     """SM0 receives a program over UART and writes it into memory; SM1 then runs it."""
-    h, pins = await start(dut)
+    h, pins = await start2(dut)
     loader, payload = V2["uart_loader"], V2["uart_tx_plain"]
     baud = 1_000_000
     bit_ns = int(1e9 / baud)

@@ -58,6 +58,9 @@ Pins G24 to G31 are not bonded out. They are wires between SMs. One SM can drive
 ### Relocatable programs
 PROG_BASE gives each SM its own 32 instruction window into the 64 entry memory, so programs are assembled once and can be loaded at any address.
 
+### v2 extensions
+Each SM also has a wire automaton (a 16 state table between the shift registers and the pin, for stuffing, line codes and pin watching), traps (alarm and stall timeout handlers), program writes (`mov prog`) and a seeded fault injector. They are specified in [extensions.md](extensions.md).
+
 ## Pin map
 
 | Pad | Function |
@@ -71,7 +74,7 @@ PROG_BASE gives each SM its own 32 instruction window into the 64 entry memory, 
 | ui_in[7:3] | G16 to G20, inputs |
 | none | G24 to G31, internal link lines |
 
-G15 and G21 to G23 read as 0. Pad inputs go through a 2 flop synchronizer, so SMs see them 2 system clocks late. Open drain buses like I2C use PINDIRS with the output value held at 0 (drive low by enabling the output, release by disabling it) plus pull-up resistors on the board.
+G21, G22, G23 and G15 are the automaton FLAG bits of SM0 to SM3, so `jmp pin`, `wait pin` and `in pins` can read them. Pad inputs go through a 2 flop synchronizer, so SMs see them 2 system clocks late. Open drain buses like I2C use PINDIRS with the output value held at 0 (drive low by enabling the output, release by disabling it) plus pull-up resistors on the board.
 
 ## Host interface
 
@@ -99,7 +102,8 @@ Global registers
 | 0x09 | PAD_OE | R | output enable of G0 to G31 |
 | 0x0A | PAD_IN | R | input value of G0 to G31 as the SMs see it |
 | 0x0B | CHAIN | RW | SM n: [4n+2] enable, [4n+1:4n] source SM whose RX FIFO feeds SM n's TX FIFO |
-| 0x0C | CAPS | R | [31:24] program memory depth (64), [23:16] FIFO depth (4), [7:0] number of SMs |
+| 0x0C | CAPS | R | [31:24] program memory depth (64), [23:16] FIFO depth (4), [15:8] extensions (0x0F), [7:0] number of SMs |
+| 0x50 + 8n | extensions | RW | SM n's automaton, trap and chaos registers, see [extensions.md](extensions.md) |
 
 Register blocks of SMs that are not built read as 0 and ignore writes, and their CTRL bits read as 0, so software can find the SM count from CAPS or by writing 0xF to CTRL and reading it back.
 
@@ -135,3 +139,5 @@ Per SM registers, base 0x10 + 0x10 x n
 The first complete build had four state machines. Synthesis with Tiny Tapeout's default delay oriented script came out at 1.12 mm2 of cells, mostly buffers, so global placement failed at 102% utilization. With an area oriented script (`SYNTH_STRATEGY` = `AREA 0` in `src/config.json`) the cells fit at 53% utilization, but global routing overflowed. Metal3 demand reached 104% of capacity and detailed routing failed. IHP CMOS5L gives Tiny Tapeout designs three signal routing layers (Metal2 to Metal4), and a design built from barrel shifters, rotators and wide multiplexers needs far more wiring per cell than typical logic.
 
 Rather than weaken every state machine, the RTL takes the SM count as a parameter and the silicon build uses two. That halves the area to about 320,000 um2 of cells (about 27% utilization) and leaves routing headroom, while keeping every feature: the full instruction set, CRC units, FIFO joining and chaining, link lines and relocatable programs. Two SMs still cover a full duplex UART, a protocol bridge with no host traffic, and a transmitter plus receiver self test over the link lines. The same test suite passes for `NUM_SM = 2` and `NUM_SM = 4` (`make NUM_SM=4` in `test/`).
+
+The v2 extensions add about 125,000 um2 (two 64 entry automaton tables are most of it), for about 442,000 um2 of cells after synthesis, roughly 37% of the 8x4 core.

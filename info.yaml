@@ -3,7 +3,7 @@ project:
   title:        "Polyglot programmable protocol emulator"
   author:       "Avyukt Raghuvanshi"
   discord:      ""
-  description:  "Four PIO style state machines with CRC units and FIFO chaining that bit bang any serial protocol"
+  description:  "PIO style state machines with wire automata, traps, CRC units and self loading that bit bang any serial protocol"
   language:     "Verilog"
   clock_hz:     25000000
 
