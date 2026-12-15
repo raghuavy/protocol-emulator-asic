@@ -5,7 +5,9 @@
 pgasm: assembler for Polyglot state machine programs.
 
 The syntax follows the RP2040 pioasm language, plus the Polyglot
-extensions (the CRC source and destination). Example
+extensions: the CRC source and destination, and the v2 instructions
+`in rnd, n`, `set wa, v`, `set trap, v` and `mov prog, src`
+(docs/extensions.md). Example
 
     .program uart_tx
     .side_set 1 opt
@@ -60,11 +62,11 @@ class Program:
 
 
 _JMP_COND = {"": 0, "!x": 1, "x--": 2, "!y": 3, "y--": 4, "x!=y": 5, "pin": 6, "!osre": 7}
-_IN_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "crc": 4, "isr": 6, "osr": 7}
+_IN_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "crc": 4, "rnd": 5, "isr": 6, "osr": 7}
 _OUT_DST = {"pins": 0, "x": 1, "y": 2, "null": 3, "pindirs": 4, "pc": 5, "isr": 6, "exec": 7}
 _MOV_DST = {"pins": 0, "x": 1, "y": 2, "crc": 3, "exec": 4, "pc": 5, "isr": 6, "osr": 7}
 _MOV_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "crc": 4, "status": 5, "isr": 6, "osr": 7}
-_SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
+_SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4, "wa": 5, "trap": 6}
 
 
 def _strip_comment(line):
@@ -259,9 +261,14 @@ class _Parser:
                 mop, src = 1, src[1:]
             elif src.startswith("::"):
                 mop, src = 2, src[2:]
-            if dst not in _MOV_DST or src not in _MOV_SRC:
+            if dst == "prog":                                   # v2: program write
+                if mop or src not in _MOV_SRC:
+                    raise AsmError("bad mov prog")
+                word = 0xA000 | (3 << 3) | _MOV_SRC[src]
+            elif dst not in _MOV_DST or src not in _MOV_SRC:
                 raise AsmError("bad mov")
-            word = 0xA000 | (_MOV_DST[dst] << 5) | (mop << 3) | _MOV_SRC[src]
+            else:
+                word = 0xA000 | (_MOV_DST[dst] << 5) | (mop << 3) | _MOV_SRC[src]
         elif op == "irq":
             clr = wait = 0
             rel = False
@@ -306,7 +313,7 @@ class _Parser:
 
 
 _ALL_KEYWORDS = set(_JMP_COND) | set(_IN_SRC) | set(_OUT_DST) | set(_MOV_DST) | \
-    set(_MOV_SRC) | {"gpio", "pin", "irq", "rel", "set", "wait", "clear", "nowait",
+    set(_MOV_SRC) | set(_SET_DST) | {"prog", "gpio", "pin", "irq", "rel", "set", "wait", "clear", "nowait",
                      "iffull", "ifempty", "block", "noblock"}
 
 

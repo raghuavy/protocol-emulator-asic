@@ -8,6 +8,9 @@
  * fractional clock divider, side-set, delays, autopush/autopull and a
  * bit serial CRC unit that snoops 1 bit IN or OUT operations.
  *
+ * Version 2 adds the wire automaton, traps, program writes and seeded
+ * chaos, specified in docs/extensions.md.
+ *
  * All outputs that cause side effects elsewhere (pin writes, FIFO push/pop,
  * IRQ set/clear) are combinational and only asserted in a cycle where an
  * instruction executes. The top level commits them on the next clock edge.
@@ -92,7 +95,49 @@ module pg_sm #(
 
     output reg         stalled,
     output wire [31:0] x_out,
-    output wire [31:0] y_out
+    output wire [31:0] y_out,
+
+    // Wire automaton (docs/extensions.md section 1)
+    input  wire [1:0]  wa_mode,      // 0 off, 1 TX, 2 RX, 3 WATCH
+    input  wire [4:0]  wa_pin_a,
+    input  wire [4:0]  wa_pin_b,
+    input  wire [2:0]  wa_irq,
+    input  wire        wa_irq_en,
+    input  wire [511:0] wa_table,    // entry k at [8k+7:8k], k = {state, a, b}
+    input  wire        host_wa_wr,
+    input  wire [4:0]  host_wa_wdata,
+    output reg  [3:0]  wa_state,
+    output reg         wa_flag,
+
+    // Traps (section 2)
+    input  wire [4:0]  trap_avec,
+    input  wire [4:0]  trap_tvec,
+    input  wire        trap_aen,
+    input  wire        trap_ten,
+    input  wire [15:0] trap_to,
+    input  wire        host_trap_wr,
+    input  wire        host_trap_arm,
+    input  wire        host_trap_clrpend,
+    output reg         armed,
+    output reg         alarm_pend,
+    output reg  [15:0] stall_cnt,
+    output reg  [4:0]  epc,
+    output reg  [1:0]  cause,
+
+    // Program writes (section 3)
+    output reg         pwv,
+    output reg  [5:0]  pwa,
+    output reg  [15:0] pwd,
+    input  wire        pw_ack,
+
+    // Seeded chaos (section 4)
+    input  wire [7:0]  flip_p,
+    input  wire [7:0]  jit_mask,
+    input  wire        flip_tx,
+    input  wire        flip_rx,
+    input  wire        host_rng_wr,
+    input  wire [31:0] host_rng_wdata,
+    output reg  [31:0] rng
 );
 
   // ---------------------------------------------------------------------------
@@ -168,7 +213,7 @@ module pg_sm #(
       div_cnt  <= 17'd1;
       frac_acc <= 8'd0;
     end else if (tick) begin
-      div_cnt  <= div_reload + {16'd0, frac_sum[8]};
+      div_cnt  <= div_reload + {16'd0, frac_sum[8]} + {9'd0, rng[7:0] & jit_mask};
       frac_acc <= frac_sum[7:0];
     end else begin
       div_cnt  <= div_cnt - 17'd1;
@@ -181,8 +226,15 @@ module pg_sm #(
   wire host_step = exec_valid && exec_from_host;
   wire step      = host_step || tick;
   wire in_delay  = (delay_cnt != 5'd0) && !host_step;
-  // Host exec and restart take over the cycle, so nothing executes then.
-  wire run       = step && !in_delay && !host_exec && !restart;
+
+  // Traps (all inputs are registers, so this stays off the fetch path)
+  wire timeout_hit = trap_ten && (trap_to != 16'd0) && (stall_cnt >= trap_to);
+  wire alarm_due   = trap_aen && alarm_pend;
+  wire trap_take   = tick && !host_step && !host_exec && !restart && armed &&
+                     (alarm_due || timeout_hit);
+
+  // Host exec, restart and a trap take over the cycle, so nothing executes then.
+  wire run       = step && !in_delay && !host_exec && !restart && !trap_take;
 
   wire [15:0] cur = exec_valid ? exec_instr : fetched_instr;
   wire [2:0]  op  = cur[15:13];
@@ -219,6 +271,23 @@ module pg_sm #(
 
   wire [2:0]  irq_idx  = arg[4] ? {arg[2], arg[1:0] + SM_ID} : arg[2:0];
 
+  // ---------------------------------------------------------------------------
+  // Wire automaton lookups. Both entries for the current state and pin B are
+  // read from registers in parallel with instruction fetch; the data bit only
+  // picks one of them late.
+  // ---------------------------------------------------------------------------
+  wire       wa_b       = pins_in[wa_pin_b];
+  wire [7:0] wa_e0      = wa_table[8*{wa_state, 1'b0, wa_b} +: 8];
+  wire [7:0] wa_e1      = wa_table[8*{wa_state, 1'b1, wa_b} +: 8];
+  wire       wa_dep     = (wa_e0 != wa_e1);
+  wire       wa_pending = !wa_e0[5] && !wa_e1[5];
+  wire       wa_tx_mode = (wa_mode == 2'd1);
+  wire       wa_rx_mode = (wa_mode == 2'd2);
+  wire       watch_step = (wa_mode == 2'd3) && tick;
+  wire [7:0] wa_ew      = pins_in[wa_pin_a] ? wa_e1 : wa_e0;
+  wire       flip_bit   = (rng[7:0] < flip_p);
+  wire       refill     = autopull && (osr_cnt >= pull_thr);
+
 
   // ---------------------------------------------------------------------------
   // Execute (combinational)
@@ -241,6 +310,13 @@ module pg_sm #(
   reg        crc_bit_valid, crc_bit_is_in, crc_bit;
   reg        crc_wr_sm;
   reg [31:0] crc_wdata_sm;
+  reg        wa_step;              // a TX or RX automaton step in this instruction
+  reg [7:0]  wa_e;                 // the entry it uses
+  reg        set_wa, set_trap;
+  reg        c_pw;
+  reg [15:0] c_pw_data;
+  reg        rng_use_c;            // the instruction uses the generator if it commits
+  reg        txa, in_bit, bit_eff;
 
   // temporaries
   reg [31:0] src_v, shifted, dout, src_osr;
@@ -260,6 +336,9 @@ module pg_sm #(
     n_irq_armed = irq_armed;
     crc_bit_valid = 1'b0; crc_bit_is_in = 1'b0; crc_bit = 1'b0;
     crc_wr_sm = 1'b0; crc_wdata_sm = 32'd0;
+    wa_step = 1'b0; wa_e = 8'd0; set_wa = 1'b0; set_trap = 1'b0;
+    c_pw = 1'b0; c_pw_data = 16'd0; rng_use_c = 1'b0;
+    txa = 1'b0; in_bit = 1'b0; bit_eff = 1'b0;
     src_v = 32'd0; shifted = 32'd0; dout = 32'd0; src_osr = osr;
     src_cnt = osr_cnt; cnt_sum = 7'd0; cond = 1'b0;
 
@@ -274,7 +353,7 @@ module pg_sm #(
           3'd4: begin cond = (y != 32'd0); n_y = y - 32'd1; end
           3'd5: cond = (x != y);
           3'd6: cond = pins_in[jmp_pin];
-          default: cond = (osr_cnt < pull_thr);
+          default: cond = (osr_cnt < pull_thr) || (wa_tx_mode && wa_pending);
         endcase
         jump = cond;
         jump_target = arg[4:0];
@@ -300,10 +379,19 @@ module pg_sm #(
           3'd1: src_v = x;
           3'd2: src_v = y;
           3'd4: src_v = crc_val;
+          3'd5: src_v = rng;
           3'd6: src_v = isr;
           3'd7: src_v = osr;
           default: src_v = 32'd0;
         endcase
+        // chaos: flip a sampled pin bit (before the automaton and the CRC)
+        in_bit    = src_v[0] ^ (flip_rx && (arg[7:5] == 3'd0) && (nbits == 6'd1) && flip_bit);
+        rng_use_c = (arg[7:5] == 3'd5) || (flip_rx && (arg[7:5] == 3'd0) && (nbits == 6'd1));
+        // RX automaton: decode one line bit, maybe emit one data bit
+        wa_step = wa_rx_mode && (nbits == 6'd1);
+        wa_e    = in_bit ? wa_e1 : wa_e0;
+        bit_eff = wa_step ? wa_e[4] : in_bit;
+        src_v   = {src_v[31:1], bit_eff};
         if (nbits == 6'd32)
           shifted = src_v;
         else if (in_shiftdir)
@@ -311,7 +399,9 @@ module pg_sm #(
         else
           shifted = (isr << nbits) | (src_v & lowmask(nbits));
         cnt_sum = {1'b0, isr_cnt} + {1'b0, nbits};
-        if (autopush && (sat32(cnt_sum) >= push_thr)) begin
+        if (wa_step && !wa_e[5]) begin
+          // the automaton dropped the bit: the ISR and FIFO are untouched
+        end else if (autopush && (sat32(cnt_sum) >= push_thr)) begin
           if (rx_full) begin
             stall = 1'b1;
           end else begin
@@ -324,34 +414,65 @@ module pg_sm #(
           n_isr     = shifted;
           n_isr_cnt = sat32(cnt_sum);
         end
-        crc_bit_valid = (nbits == 6'd1);
+        crc_bit_valid = (nbits == 6'd1) && (!wa_step || wa_e[5]);
         crc_bit_is_in = 1'b1;
-        crc_bit       = src_v[0];
+        crc_bit       = bit_eff;
       end
 
       // ---------------------------------------------------------------- OUT
       3'b011: begin
-        if (autopull && (osr_cnt >= pull_thr)) begin
-          if (tx_empty) begin
+        // next data bit, for the TX automaton
+        txa = refill ? (!tx_empty && (out_shiftdir ? tx_data[0] : tx_data[31]))
+                     : (out_shiftdir ? osr[0] : osr[31]);
+        wa_step = wa_tx_mode && (nbits == 6'd1);
+        wa_e    = txa ? wa_e1 : wa_e0;
+        if (wa_step) begin
+          // TX automaton: emit one line bit, maybe consume one data bit
+          if (refill && tx_empty && (wa_dep || wa_e0[5])) begin
             stall = 1'b1;
-          end else begin
-            src_osr  = tx_data;
-            src_cnt  = 6'd0;
-            c_tx_pop = 1'b1;
+          end else if (wa_e[5]) begin
+            if (refill) begin
+              src_osr  = tx_data;
+              src_cnt  = 6'd0;
+              c_tx_pop = 1'b1;
+            end
+            n_osr     = out_shiftdir ? (src_osr >> 1) : (src_osr << 1);
+            n_osr_cnt = sat32({1'b0, src_cnt} + 7'd1);
           end
-        end
-        if (nbits == 6'd32) begin
-          dout  = src_osr;
-          n_osr = 32'd0;
-        end else if (out_shiftdir) begin
-          dout  = src_osr & lowmask(nbits);
-          n_osr = src_osr >> nbits;
+          dout          = {31'd0, wa_e[4]};
+          crc_bit_valid = wa_e[5];
+          crc_bit       = txa;
         end else begin
-          dout  = src_osr >> (6'd32 - nbits);
-          n_osr = src_osr << nbits;
+          if (refill) begin
+            if (tx_empty) begin
+              stall = 1'b1;
+            end else begin
+              src_osr  = tx_data;
+              src_cnt  = 6'd0;
+              c_tx_pop = 1'b1;
+            end
+          end
+          if (nbits == 6'd32) begin
+            dout  = src_osr;
+            n_osr = 32'd0;
+          end else if (out_shiftdir) begin
+            dout  = src_osr & lowmask(nbits);
+            n_osr = src_osr >> nbits;
+          end else begin
+            dout  = src_osr >> (6'd32 - nbits);
+            n_osr = src_osr << nbits;
+          end
+          cnt_sum       = {1'b0, src_cnt} + {1'b0, nbits};
+          n_osr_cnt     = sat32(cnt_sum);
+          crc_bit_valid = (nbits == 6'd1);
+          crc_bit       = dout[0];
         end
-        cnt_sum   = {1'b0, src_cnt} + {1'b0, nbits};
-        n_osr_cnt = sat32(cnt_sum);
+        crc_bit_is_in = 1'b0;
+        // chaos: flip a driven bit (after the automaton, the CRC sees the data)
+        if (flip_tx && (nbits == 6'd1) && (arg[7:5] == 3'd0 || arg[7:5] == 3'd4)) begin
+          dout[0]   = dout[0] ^ flip_bit;
+          rng_use_c = 1'b1;
+        end
         pw_data = dout;
         case (arg[7:5])
           3'd0: pw_en = 1'b1;
@@ -363,9 +484,6 @@ module pg_sm #(
           3'd7: begin new_exec = 1'b1; new_exec_instr = dout[15:0]; end
           default: ;
         endcase
-        crc_bit_valid = (nbits == 6'd1);
-        crc_bit_is_in = 1'b0;
-        crc_bit       = dout[0];
       end
 
       // ---------------------------------------------------------- PUSH/PULL
@@ -417,7 +535,20 @@ module pg_sm #(
         endcase
         pw_data = dout;
         case (arg[7:5])
-          3'd0: pw_en = 1'b1;
+          3'd0: begin
+            if (arg[4:3] == 2'd3) begin
+              // mov prog, src: queue a program memory write at X, then X++
+              if (pwv) begin
+                stall = 1'b1;
+              end else begin
+                c_pw      = 1'b1;
+                c_pw_data = src_v[15:0];
+                n_x       = x + 32'd1;
+              end
+            end else begin
+              pw_en = 1'b1;
+            end
+          end
           3'd1: n_x = dout;
           3'd2: n_y = dout;
           3'd3: begin crc_wr_sm = 1'b1; crc_wdata_sm = dout; end
@@ -457,6 +588,8 @@ module pg_sm #(
           3'd1: n_x = {27'd0, arg[4:0]};
           3'd2: n_y = {27'd0, arg[4:0]};
           3'd4: begin pw_en = 1'b1; pw_dir = 1'b1; end
+          3'd5: set_wa = 1'b1;
+          3'd6: set_trap = 1'b1;
           default: ;
         endcase
       end
@@ -468,6 +601,13 @@ module pg_sm #(
   // ---------------------------------------------------------------------------
   wire commit   = run && !stall;
   wire apply_ss = run && ss_enable;
+
+  // Wire automaton step: an instruction step (TX/RX) or a watch tick
+  wire       wa_cmd    = commit && set_wa;
+  wire       wa_ins    = commit && wa_step;
+  wire       wa_go     = !host_wa_wr && !wa_cmd && (wa_ins || watch_step);
+  wire [7:0] wa_eg     = wa_ins ? wa_e : wa_ew;
+  wire       alarm_set = wa_go && (wa_eg[7:6] == 2'd3);
 
   // Side-set has priority over OUT/SET/MOV for the same pins.
   wire [31:0] pw_lmask    = lowmask(pw_cnt);
@@ -489,7 +629,8 @@ module pg_sm #(
   assign tx_pop  = commit && c_tx_pop;
   assign rx_push = commit && c_rx_push;
   assign rx_data = c_rx_data;
-  assign irq_set = run ? c_irq_set : 8'd0;   // IRQ wait sets the flag while stalling
+  assign irq_set = (run ? c_irq_set : 8'd0)      // IRQ wait sets the flag while stalling
+                 | ((alarm_set && wa_irq_en) ? (8'd1 << wa_irq) : 8'd0);
   assign irq_clr = commit ? c_irq_clr : 8'd0;
 
   // ---------------------------------------------------------------------------
@@ -550,6 +691,13 @@ module pg_sm #(
       exec_valid <= 1'b0;
       irq_armed  <= 1'b0;
       stalled    <= 1'b0;
+    end else if (trap_take) begin
+      pc             <= alarm_due ? trap_avec : trap_tvec;
+      delay_cnt      <= 5'd0;
+      exec_valid     <= 1'b0;
+      exec_from_host <= 1'b0;
+      irq_armed      <= 1'b0;
+      stalled        <= 1'b0;
     end else if (run) begin
       irq_armed <= n_irq_armed;
       stalled   <= stall;
@@ -576,6 +724,93 @@ module pg_sm #(
     end
   end
 
-  wire _unused_sm = &{1'b0, ss_en_shift[4:1], crc_top_v[31:1]};
+  // ---------------------------------------------------------------------------
+  // Wire automaton state
+  // ---------------------------------------------------------------------------
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      wa_state <= 4'd0;
+      wa_flag  <= 1'b0;
+    end else if (host_wa_wr) begin
+      wa_state <= host_wa_wdata[3:0];
+      wa_flag  <= host_wa_wdata[4];
+    end else if (wa_cmd) begin
+      wa_state <= arg[3:0];
+      wa_flag  <= arg[4];
+    end else if (wa_go) begin
+      wa_state <= wa_eg[3:0];
+      if (wa_eg[7:6] != 2'd0)
+        wa_flag <= (wa_eg[7:6] != 2'd2);
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Trap state
+  // ---------------------------------------------------------------------------
+  wire tr_cmd  = commit && set_trap;
+  wire pend_clr = (trap_take && alarm_due) || (host_trap_wr && host_trap_clrpend) ||
+                  (tr_cmd && arg[1]);
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      armed      <= 1'b0;
+      alarm_pend <= 1'b0;
+      epc        <= 5'd0;
+      cause      <= 2'd0;
+      stall_cnt  <= 16'd0;
+    end else begin
+      if (trap_take) begin
+        armed <= 1'b0;
+        epc   <= pc;
+        cause <= alarm_due ? 2'd1 : 2'd2;
+      end else if (host_trap_wr) begin
+        armed <= host_trap_arm;
+      end else if (tr_cmd) begin
+        armed <= arg[0];
+      end
+      alarm_pend <= (alarm_pend && !pend_clr) || alarm_set;
+      if (restart || host_exec || trap_take)
+        stall_cnt <= 16'd0;
+      else if (run)
+        stall_cnt <= !stall ? 16'd0 : ((&stall_cnt) ? stall_cnt : stall_cnt + 16'd1);
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Program write buffer
+  // ---------------------------------------------------------------------------
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      pwv <= 1'b0;
+      pwa <= 6'd0;
+      pwd <= 16'd0;
+    end else if (pw_ack) begin
+      pwv <= 1'b0;
+    end else if (commit && c_pw) begin
+      pwv <= 1'b1;
+      pwa <= x[5:0];
+      pwd <= c_pw_data;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Random number generator (xorshift32, advances once per cycle of use)
+  // ---------------------------------------------------------------------------
+  wire [31:0] xs1     = rng ^ (rng << 13);
+  wire [31:0] xs2     = xs1 ^ (xs1 >> 17);
+  wire [31:0] xs3     = xs2 ^ (xs2 << 5);
+  wire        rng_use = (commit && rng_use_c) || (tick && (jit_mask != 8'd0));
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n)
+      rng <= 32'd1;
+    else if (host_rng_wr)
+      rng <= (host_rng_wdata == 32'd0) ? 32'd1 : host_rng_wdata;
+    else if (rng_use)
+      rng <= xs3;
+  end
+
+  wire _unused_sm = &{1'b0, ss_en_shift[4:1], crc_top_v[31:1], wa_eg[5:4]};
 
 endmodule

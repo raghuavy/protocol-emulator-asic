@@ -10,12 +10,16 @@
  * TX FIFO can be fed straight from another SM's RX FIFO (FIFO chaining).
  * A host configures everything over SPI. See docs/architecture.md.
  *
+ * Version 2 adds a wire automaton, traps, program writes from state
+ * machines and seeded chaos to every SM (docs/extensions.md).
+ *
  * Pins
  *   ui_in[0]    host SCK          ui_in[7:3]  G16..G20 (inputs)
  *   ui_in[1]    host CS_N         uo_out[6:0] G8..G14  (outputs)
  *   ui_in[2]    host MOSI         uo_out[7]   host MISO
  *   uio[7:0]    G0..G7 (bidirectional)
  *   G24..G31    internal link lines between SMs (not bonded out)
+ *   G21..G23    automaton FLAG of SM0..SM2 (virtual), G15 FLAG of SM3
  */
 
 `default_nettype none
@@ -59,10 +63,11 @@ module tt_um_raghuavy_polyglot #(
   reg  [31:0] gpio_out;
   reg  [31:0] gpio_oe;
 
+  wire [3:0]  wa_flags;                      // automaton FLAG of each SM
   wire [31:0] pins_in = {gpio_out[31:24],   // G24..G31 internal links
-                         3'b000,            // G21..G23
+                         wa_flags[2:0],     // G21..G23 automaton flags SM0..SM2
                          ui_s2,             // G16..G20
-                         1'b0,              // G15
+                         wa_flags[3],       // G15 automaton flag SM3
                          gpio_out[14:8],    // G8..G14 read back outputs
                          uio_s2};           // G0..G7
 
@@ -94,6 +99,11 @@ module tt_um_raghuavy_polyglot #(
   wire        is_sm    = (bus_addr[6:4] != 3'd0) && ({1'b0, bus_addr[6:4]} <= NUM_SM[3:0]);
   wire [1:0]  sm_sel   = bus_addr[5:4] - 2'd1;   // 0x1n..0x4n -> SM0..SM3
   wire [3:0]  reg_off  = bus_addr[3:0];
+  // Extension block: SM n at 0x50 + 8n
+  wire [3:0]  ext_idx  = bus_addr[6:3] - 4'hA;
+  wire        is_ext   = (bus_addr[6:3] >= 4'hA) && (ext_idx < NUM_SM[3:0]);
+  wire [1:0]  ext_sel  = ext_idx[1:0];
+  wire [2:0]  ext_off  = bus_addr[2:0];
 
   // ---------------------------------------------------------------------------
   // Global registers
@@ -109,10 +119,30 @@ module tt_um_raghuavy_polyglot #(
   wire [7:0]  sm_irq_set [0:3];
   wire [7:0]  sm_irq_clr [0:3];
 
+  // Program writes from SMs: one write per cycle, host first, then SM0..SM3
+  wire [3:0]  sm_pwv;
+  wire [23:0] sm_pwa;
+  wire [63:0] sm_pwd;
+  wire [3:0]  sm_pw_ack;
+
   wire g_wr = bus_wr && is_glob;
   wire [7:0] host_irq_clr   = (g_wr && reg_off == 4'h4) ? bus_wdata[7:0] : 8'd0;
   wire [7:0] host_irq_force = (g_wr && reg_off == 4'h5) ? bus_wdata[7:0] : 8'd0;
   wire       imem_wr        = g_wr && (reg_off == 4'h7);
+
+  assign sm_pw_ack[0] = !imem_wr && sm_pwv[0];
+  assign sm_pw_ack[1] = !imem_wr && sm_pwv[1] && !sm_pwv[0];
+  assign sm_pw_ack[2] = !imem_wr && sm_pwv[2] && !(|sm_pwv[1:0]);
+  assign sm_pw_ack[3] = !imem_wr && sm_pwv[3] && !(|sm_pwv[2:0]);
+  wire        imem_we = imem_wr || (|sm_pwv);
+  wire [5:0]  imem_wa = imem_wr      ? instr_ptr :
+                        sm_pw_ack[0] ? sm_pwa[5:0]   :
+                        sm_pw_ack[1] ? sm_pwa[11:6]  :
+                        sm_pw_ack[2] ? sm_pwa[17:12] : sm_pwa[23:18];
+  wire [15:0] imem_wd = imem_wr      ? bus_wdata[15:0] :
+                        sm_pw_ack[0] ? sm_pwd[15:0]  :
+                        sm_pw_ack[1] ? sm_pwd[31:16] :
+                        sm_pw_ack[2] ? sm_pwd[47:32] : sm_pwd[63:48];
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -132,10 +162,10 @@ module tt_um_raghuavy_polyglot #(
         clkdiv_restart <= bus_wdata[11:8] & SM_MASK;
       end
       if (g_wr && reg_off == 4'h6) instr_ptr <= bus_wdata[5:0];
-      if (imem_wr) begin
-        imem[16*instr_ptr +: 16] <= bus_wdata[15:0];
-        instr_ptr       <= instr_ptr + 6'd1;
-      end
+      if (imem_wr)
+        instr_ptr <= instr_ptr + 6'd1;
+      if (imem_we)
+        imem[16*imem_wa +: 16] <= imem_wd;
       if (g_wr && reg_off == 4'hB) chain_cfg <= bus_wdata[15:0] & 16'h7777;
       irq_flags <= (irq_flags & ~(host_irq_clr | sm_irq_clr[0] | sm_irq_clr[1] |
                                   sm_irq_clr[2] | sm_irq_clr[3]))
@@ -156,6 +186,7 @@ module tt_um_raghuavy_polyglot #(
 
   wire [127:0] sm_out_mask, sm_out_val, sm_dir_mask, sm_dir_val;
   wire [127:0] sm_rdata;            // per SM register read data
+  wire [127:0] ext_rdata;           // per SM extension register read data
   wire [3:0]   sm_rx_full_f, sm_rx_empty_f, sm_tx_full_f, sm_tx_empty_f;
   wire [15:0]  sm_tx_lvl, sm_rx_lvl;
 
@@ -181,6 +212,11 @@ module tt_um_raghuavy_polyglot #(
       assign sm_tx_empty_f[i]    = 1'b1;
       assign sm_tx_lvl[4*i+:4]   = 4'd0;
       assign sm_rx_lvl[4*i+:4]   = 4'd0;
+      assign wa_flags[i]         = 1'b0;
+      assign sm_pwv[i]           = 1'b0;
+      assign sm_pwa[6*i+:6]      = 6'd0;
+      assign sm_pwd[16*i+:16]    = 16'd0;
+      assign ext_rdata[32*i+:32] = 32'd0;
     end
     for (i = 0; i < NUM_SM; i = i + 1) begin : g_sm
       // ------------------------------------------------ config registers
@@ -197,9 +233,73 @@ module tt_um_raghuavy_polyglot #(
       reg [4:0]  crc_width_m1;
       reg [5:0]  prog_base;
       reg        fifo_clear;
+      // extension config
+      reg [1:0]  wa_mode;
+      reg [4:0]  wa_pin_a, wa_pin_b;
+      reg [2:0]  wa_irq;
+      reg        wa_irq_en;
+      reg [3:0]  wa_ptr;
+      reg [511:0] wa_table;
+      reg [4:0]  trap_avec, trap_tvec;
+      reg        trap_aen, trap_ten;
+      reg [15:0] trap_to;
+      reg [7:0]  flip_p, jit_mask;
+      reg        flip_tx, flip_rx;
 
       wire sel   = is_sm && (sm_sel == i);
       wire wr    = bus_wr && sel;
+      wire xsel  = is_ext && (ext_sel == i);
+      wire xwr   = bus_wr && xsel;
+
+      always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+          wa_mode   <= 2'd0;
+          wa_pin_a  <= 5'd0;
+          wa_pin_b  <= 5'd0;
+          wa_irq    <= 3'd0;
+          wa_irq_en <= 1'b0;
+          wa_ptr    <= 4'd0;
+          wa_table  <= 512'd0;
+          trap_avec <= 5'd0;
+          trap_tvec <= 5'd0;
+          trap_aen  <= 1'b0;
+          trap_ten  <= 1'b0;
+          trap_to   <= 16'd0;
+          flip_p    <= 8'd0;
+          jit_mask  <= 8'd0;
+          flip_tx   <= 1'b0;
+          flip_rx   <= 1'b0;
+        end else if (xwr) begin
+          case (ext_off)
+            3'd0: begin
+              wa_mode   <= bus_wdata[1:0];
+              wa_pin_a  <= bus_wdata[6:2];
+              wa_pin_b  <= bus_wdata[11:7];
+              wa_irq    <= bus_wdata[14:12];
+              wa_irq_en <= bus_wdata[15];
+            end
+            3'd1: begin
+              wa_table[32*wa_ptr +: 32] <= bus_wdata;
+              wa_ptr <= wa_ptr + 4'd1;
+            end
+            3'd2: wa_ptr <= bus_wdata[3:0];
+            3'd4: begin
+              trap_avec <= bus_wdata[4:0];
+              trap_tvec <= bus_wdata[9:5];
+              trap_aen  <= bus_wdata[10];
+              trap_ten  <= bus_wdata[11];
+              trap_to   <= bus_wdata[31:16];
+            end
+            3'd6: begin
+              flip_p   <= bus_wdata[7:0];
+              jit_mask <= bus_wdata[15:8];
+              flip_tx  <= bus_wdata[16];
+              flip_rx  <= bus_wdata[17];
+            end
+            default: ;
+          endcase
+        end
+      end
       wire chain_en  = chain_cfg[4*i+2];
       wire [1:0] chain_src = chain_cfg[4*i+1:4*i];
 
@@ -338,6 +438,19 @@ module tt_um_raghuavy_polyglot #(
       wire        stalled;
       wire        host_exec = wr && (reg_off == 4'h6);
       wire        host_crc_wr = wr && (reg_off == 4'h9);
+      wire [3:0]  wa_state;
+      wire        wa_flag, armed, alarm_pend;
+      wire [15:0] stall_cnt;
+      wire [4:0]  epc;
+      wire [1:0]  cause;
+      wire [31:0] rng;
+      wire        pwv;
+      wire [5:0]  pwa;
+      wire [15:0] pwd;
+      assign wa_flags[i]      = wa_flag;
+      assign sm_pwv[i]        = pwv;
+      assign sm_pwa[6*i+:6]   = pwa;
+      assign sm_pwd[16*i+:16] = pwd;
 
       pg_sm #(.SM_ID(i)) u_sm (
           .clk            (clk),
@@ -397,8 +510,58 @@ module tt_um_raghuavy_polyglot #(
           .irq_clr        (sm_irq_clr[i]),
           .stalled        (stalled),
           .x_out          (x_out),
-          .y_out          (y_out)
+          .y_out          (y_out),
+          .wa_mode        (wa_mode),
+          .wa_pin_a       (wa_pin_a),
+          .wa_pin_b       (wa_pin_b),
+          .wa_irq         (wa_irq),
+          .wa_irq_en      (wa_irq_en),
+          .wa_table       (wa_table),
+          .host_wa_wr     (xwr && (ext_off == 3'd3)),
+          .host_wa_wdata  (bus_wdata[4:0]),
+          .wa_state       (wa_state),
+          .wa_flag        (wa_flag),
+          .trap_avec      (trap_avec),
+          .trap_tvec      (trap_tvec),
+          .trap_aen       (trap_aen),
+          .trap_ten       (trap_ten),
+          .trap_to        (trap_to),
+          .host_trap_wr   (xwr && (ext_off == 3'd5)),
+          .host_trap_arm  (bus_wdata[7]),
+          .host_trap_clrpend(bus_wdata[8]),
+          .armed          (armed),
+          .alarm_pend     (alarm_pend),
+          .stall_cnt      (stall_cnt),
+          .epc            (epc),
+          .cause          (cause),
+          .pwv            (pwv),
+          .pwa            (pwa),
+          .pwd            (pwd),
+          .pw_ack         (sm_pw_ack[i]),
+          .flip_p         (flip_p),
+          .jit_mask       (jit_mask),
+          .flip_tx        (flip_tx),
+          .flip_rx        (flip_rx),
+          .host_rng_wr    (xwr && (ext_off == 3'd7)),
+          .host_rng_wdata (bus_wdata),
+          .rng            (rng)
       );
+
+      // ------------------------------------------------ extension read mux
+      reg [31:0] xrd;
+      always @* begin
+        case (ext_off)
+          3'd0: xrd = {16'd0, wa_irq_en, wa_irq, wa_pin_b, wa_pin_a, wa_mode};
+          3'd2: xrd = {28'd0, wa_ptr};
+          3'd3: xrd = {27'd0, wa_flag, wa_state};
+          3'd4: xrd = {trap_to, 4'd0, trap_ten, trap_aen, trap_tvec, trap_avec};
+          3'd5: xrd = {stall_cnt, 7'd0, alarm_pend, armed, cause, epc};
+          3'd6: xrd = {14'd0, flip_rx, flip_tx, jit_mask, flip_p};
+          3'd7: xrd = rng;
+          default: xrd = 32'd0;
+        endcase
+      end
+      assign ext_rdata[32*i+:32] = xrd;
 
       // ------------------------------------------------ register read mux
       reg [31:0] rd;
@@ -470,11 +633,13 @@ module tt_um_raghuavy_polyglot #(
         4'h9: bus_rdata = gpio_oe;
         4'hA: bus_rdata = pins_in;
         4'hB: bus_rdata = {16'd0, chain_cfg};
-        4'hC: bus_rdata = {8'd64, 8'd4, 8'd0, NUM_SM[7:0]};   // CAPS: imem depth, FIFO depth, SM count
+        4'hC: bus_rdata = {8'd64, 8'd4, 8'h0F, NUM_SM[7:0]};  // CAPS: imem depth, FIFO depth, extensions, SM count
         default: bus_rdata = 32'd0;
       endcase
     end else if (is_sm) begin
       bus_rdata = sm_rdata[32*sm_sel+:32];
+    end else if (is_ext) begin
+      bus_rdata = ext_rdata[32*ext_sel+:32];
     end else begin
       bus_rdata = 32'd0;
     end
@@ -487,6 +652,6 @@ module tt_um_raghuavy_polyglot #(
   assign uio_out = gpio_out[7:0];
   assign uio_oe  = gpio_oe[7:0];
 
-  wire _unused = &{ena, bus_rd, sm_restart, clkdiv_restart, htx_full, chain_pop, 1'b0};
+  wire _unused = &{ena, bus_rd, sm_restart, clkdiv_restart, htx_full, chain_pop, sm_pw_ack, 1'b0};
 
 endmodule

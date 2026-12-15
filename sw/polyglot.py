@@ -21,6 +21,9 @@ TXF, RXF, CLKDIV, EXECCTRL, SHIFTCTRL, PINCTRL, INSTR, CRC_POLY, CRC_CTRL, \
     CRC_VAL, X, Y, PROG_BASE = range(13)
 SM_INSTR_ADDR = INSTR   # reading INSTR gives the current PC
 
+# v2 extension registers, block of SM n at 0x50 + 8n (docs/extensions.md)
+WA_CTRL, WA_TABLE, WA_PTR, WA_STATE, TRAP_CTRL, TRAP_STAT, CHAOS, RNG = range(8)
+
 CHIP_ID = 0x50474C54
 
 # Virtual GPIO numbering
@@ -32,6 +35,10 @@ def link(n): return 24 + n     # G24..G31 internal link lines
 
 def sm_reg(sm, off):
     return 0x10 + 0x10 * sm + off
+
+
+def ext_reg(sm, off):
+    return 0x50 + 8 * sm + off
 
 
 # ------------------------------------------------------------- field packing

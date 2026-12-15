@@ -474,7 +474,14 @@ def _snapshot_rtl(top, nsm):
             in_base=(pinc >> 15) & 31, sideset_base=(pinc >> 10) & 31, set_base=(pinc >> 5) & 31,
             out_base=pinc & 31, crc_en=_int(g.crc_en), crc_src=_int(g.crc_src),
             crc_dir=_int(g.crc_dir), crc_width_m1=_int(g.crc_width_m1), crc_poly=_int(g.crc_poly),
-            prog_base=_int(g.prog_base))
+            prog_base=_int(g.prog_base),
+            wa_mode=_int(g.wa_mode), wa_pin_a=_int(g.wa_pin_a), wa_pin_b=_int(g.wa_pin_b),
+            wa_irq=_int(g.wa_irq), wa_irq_en=_int(g.wa_irq_en),
+            wa_table=[(_int(g.wa_table) >> (8 * k)) & 255 for k in range(64)],
+            trap_avec=_int(g.trap_avec), trap_tvec=_int(g.trap_tvec), trap_aen=_int(g.trap_aen),
+            trap_ten=_int(g.trap_ten), trap_to=_int(g.trap_to),
+            flip_p=_int(g.flip_p), jit_mask=_int(g.jit_mask), flip_tx=_int(g.flip_tx),
+            flip_rx=_int(g.flip_rx))
         for fifo, dst in ((g.u_f0, chip.txf[i]), (g.u_f1, chip.rxf[i])):
             mems = [_int(getattr(fifo, "mem%d" % k)) for k in range(4)]
             rp, cnt = _int(fifo.rptr), _int(fifo.count)
@@ -482,13 +489,19 @@ def _snapshot_rtl(top, nsm):
     return chip
 
 
-def _compare(top, chip, cycle):
+def _compare(top, chip, cycle, imem=True):
     errs = []
     for name, rtl, mod in (("gpio_out", _int(top.gpio_out), chip.gout),
                            ("gpio_oe", _int(top.gpio_oe), chip.goe),
                            ("irq", _int(top.irq_flags), chip.irq)):
         if rtl != mod:
             errs.append("%s rtl=%08x model=%08x" % (name, rtl, mod))
+    if imem:
+        words = _int(top.imem)
+        for k in range(64):
+            if (words >> (16 * k)) & 0xFFFF != chip.imem[k]:
+                errs.append("imem[%d] rtl=%04x model=%04x" % (k, (words >> (16 * k)) & 0xFFFF, chip.imem[k]))
+                break
     for i in range(chip.num_sm):
         g = top.g_sm[i]
         u = g.u_sm
@@ -510,6 +523,12 @@ def _rand_instr(rng, linear=False):
     delay = rng.choice([0, 0, 0, 1, 2, rng.getrandbits(5)])
     op = rng.choices(range(8), weights=[0 if linear else 22, 7, 14, 16, 8, 18, 4, 14])[0]
     arg = rng.getrandbits(8)
+    if op in (2, 3) and rng.random() < 0.35:            # 1 bit IN/OUT drive the automaton
+        arg = (arg & 0xE0) | 1
+    if op == 7 and rng.random() < 0.15:                 # set wa / set trap
+        arg = (arg & 0x1F) | (rng.choice([5, 6]) << 5)
+    if op == 5 and rng.random() < 0.06:                 # mov prog, src
+        arg = 0x18 | (arg & 7)
     if op == 1 and rng.random() < 0.7:                 # WAIT mostly on toggling pins
         arg = (arg & 0x9F) | (rng.choice([0, 1]) << 5)
     if op == 4:                                        # PUSH/PULL mostly non blocking
@@ -556,6 +575,13 @@ async def test_random_lockstep(dut):
             imem[(b[1] + 1) & 63] = 0x6061                                            # out null, 1
             imem[(b[2] + 2) & 63] = 0x4044                                            # in y, 4
             imem[(b[3] + 2) & 63] = 0x8000                                            # push noblock
+            imem[(b[1] + 3) & 63] = 0x8060                                            # push iffull block
+        # trap vectors: handlers re-arm, so stuck random programs trap out and continue
+        vecs = [(rng.getrandbits(5), rng.getrandbits(5)) for _ in range(4)]
+        for j in range(nsm):
+            for v in vecs[j]:
+                if rng.random() < 0.8:
+                    imem[(bases[j] + v) & 63] = 0xE0C3 if rng.random() < 0.7 else 0xE0C1   # set trap, 3 / 1
         await h.wr(pgl.INSTR_ADDR, 0)
         await h.wr(pgl.INSTR_DATA, *imem)
         for i in range(nsm):
@@ -573,6 +599,25 @@ async def test_random_lockstep(dut):
             await h.wr(pgl.sm_reg(i, pgl.CRC_CTRL), (rng.getrandbits(13) & 0x1F06) | (rng.random() < 0.8))
             await h.wr(pgl.sm_reg(i, pgl.CRC_VAL), rng.getrandbits(32))
             await h.wr(pgl.sm_reg(i, pgl.PROG_BASE), bases[i])
+            # v2 extensions
+            mode = rng.choice([0, 1, 1, 2, 2, 3, 3])
+            await h.wr(pgl.ext_reg(i, pgl.WA_CTRL), mode | (rng.getrandbits(14) << 2))
+            await h.wr(pgl.ext_reg(i, pgl.WA_PTR), 0)
+            table = []
+            for _k in range(64):
+                ev = rng.choices([0, 1, 2, 3], weights=[10, 3, 3, 1])[0]
+                table.append((ev << 6) | (int(rng.random() < 0.6) << 5) | rng.getrandbits(5))
+            await h.wr(pgl.ext_reg(i, pgl.WA_TABLE),
+                       *[sum(table[4 * w + j] << (8 * j) for j in range(4)) for w in range(16)])
+            await h.wr(pgl.ext_reg(i, pgl.WA_STATE), rng.getrandbits(5))
+            ten = rng.random() < 0.85
+            await h.wr(pgl.ext_reg(i, pgl.TRAP_CTRL),
+                       vecs[i][0] | (vecs[i][1] << 5) | (int(rng.random() < 0.6) << 10) | (int(ten) << 11) |
+                       (rng.choice([0, 3, 8, 30, rng.getrandbits(7) + 1]) << 16))
+            await h.wr(pgl.ext_reg(i, pgl.TRAP_STAT), (int(rng.random() < 0.8) << 7) | (rng.getrandbits(1) << 8))
+            await h.wr(pgl.ext_reg(i, pgl.CHAOS), rng.choice([0, 0x40, 0x80, rng.getrandbits(8)]) |
+                       (rng.choice([0, 0, 0, 1, 3]) << 8) | (rng.getrandbits(2) << 16))
+            await h.wr(pgl.ext_reg(i, pgl.RNG), rng.getrandbits(32))
             await h.put(i, *[rng.getrandbits(32) for _ in range(4)])
         perm = list(range(nsm))
         rng.shuffle(perm)
@@ -588,11 +633,18 @@ async def test_random_lockstep(dut):
                 pins.uio = rng.getrandbits(8)
                 pins.ui = (rng.getrandbits(5) << 3) | 0b010
                 pins.apply()
+            drains = chip.cov.get("event prog drain", 0)
             chip.step(_int(top.pins_in))        # model: one rising edge
             await FallingEdge(dut.clk)          # RTL: one rising edge
-            _compare(top, chip, cyc)
+            _compare(top, chip, cyc, imem=chip.cov.get("event prog drain", 0) != drains or cyc % 64 == 0)
             busy += sum(1 for j, st in enumerate(chip.sm) if not st.stalled and (chip.en >> j) & 1)
         dut._log.info("seed %d: %d cycles in lockstep, %d SM-cycles not stalled", seed, cycles, busy)
+        if os.environ.get("PG_DEBUG"):
+            top_stalls = sorted(((v, k) for k, v in chip.cov.items() if "stall" in k), reverse=True)[:6]
+            dut._log.info("  stalls: %s", top_stalls)
+            for j, stt in enumerate(chip.sm):
+                dut._log.info("  SM%d pc=%d mode=%d armed=%d stall_cnt=%d", j, stt.pc,
+                              stt.cfg.get("wa_mode", 0), stt.armed, stt.stall_cnt)
         total_busy += busy
         for k, v in chip.cov.items():
             cov[k] = cov.get(k, 0) + v
@@ -611,6 +663,12 @@ async def test_random_lockstep(dut):
     want |= {"irq set", "irq clear", "irq wait", "set dst=0", "set dst=1", "set dst=2", "set dst=4"}
     want |= {"event autopull", "event autopush", "event side-set", "event exec",
              "event crc update", "event wrap", "event delay"}
+    # v2 extensions
+    want |= {"in src=5", "set dst=5", "set dst=6", "mov op=3",
+             "event wa tx adv", "event wa tx hold", "event wa rx emit", "event wa rx drop",
+             "event wa watch", "event wa ev=1", "event wa ev=2", "event wa ev=3",
+             "event trap alarm", "event trap timeout", "event prog write", "event prog drain",
+             "event rng", "event flip tx", "event flip rx"}
     missing = sorted(k for k in want if cov.get(k, 0) == 0)
     os.makedirs("output", exist_ok=True)
     with open(os.path.join("output", "lockstep_coverage.txt"), "w") as f:
