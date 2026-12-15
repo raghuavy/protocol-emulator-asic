@@ -45,7 +45,7 @@ OUT PC turns a FIFO word into a jump target. The I2C program uses this as a comm
 ## Extensions beyond PIO
 
 ### Programmable CRC unit (one per SM)
-A bit serial CRC engine with programmable width (1 to 32 bits), polynomial and bit order. It watches the bits that the SM shifts out through OUT (or in through IN) one bit at a time, so the CRC is computed as a side effect of sending or receiving with no extra instructions. The program reads it with `mov x, crc` or `in crc, n`, and clears or seeds it with `mov crc, null` or `mov crc, ~null`.
+A bit serial CRC engine with programmable width (1 to 32 bits), polynomial and bit order. It watches the bits that the SM shifts out through OUT (or in through IN) one bit at a time, so the CRC is computed as a side effect of sending or receiving with no extra instructions. The program reads it with `mov x, crc` or `in crc, n`, and clears or seeds it with `mov crc, null` or `mov crc, ~null`. In LSB first mode the register is not masked to WIDTH, so a preset narrower than 32 bits (0xFFFF for CRC-16/X.25, say) has to come from the host or from a register that holds the masked value; `mov crc, ~null` gives 32 ones.
 
 This covers USB CRC5 and CRC16, CAN CRC15, Ethernet CRC32, SD card CRC7, 1-Wire CRC8 and SMBus PEC with the same hardware.
 

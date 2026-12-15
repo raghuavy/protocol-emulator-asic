@@ -31,6 +31,7 @@ NONE, SET, CLR, ALARM = 0, 1, 2, 3
 __all__ = ["Machine", "Table", "NONE", "SET", "CLR", "ALARM", "identity", "nrzi", "nrzi_decode",
            "stuff", "destuff", "can_stuff", "can_destuff", "manchester", "manchester_decode",
            "diff_manchester", "diff_manchester_decode", "pattern", "i2c_watch", "edge_watch",
+           "hdlc_deframe", "biphase_mark", "biphase_mark_decode",
            "from_table"]
 
 
@@ -193,15 +194,17 @@ def nrzi_decode(zero_toggles=True, idle=1, ev=NONE):
     return Machine("rx", idle, step, "nrzi_decode")
 
 
-def stuff(run=5, bit=1, raw_on_b=False):
+def stuff(run=5, bit=1, raw_on_b=False, data_ev=NONE, stuff_ev=NONE, stuff_first=False):
     """Insert the complement of `bit` after `run` equal bits (HDLC, USB).
-    raw_on_b: while pin B is 1, pass bits through unstuffed (flags, sync)."""
+    raw_on_b: while pin B is 1, pass bits through unstuffed (flags, sync).
+    stuff_first: a stuff bit that is owed goes out even if pin B is 1.
+    data_ev and stuff_ev: FLAG events for a data bit and for a stuff bit."""
     def step(cnt, a, b):
+        if cnt == run and (stuff_first or not (raw_on_b and b)):
+            return 0, 1 - bit, 0, stuff_ev                   # stuff bit, nothing consumed
         if raw_on_b and b:
-            return 0, a, 1, NONE
-        if cnt == run:
-            return 0, 1 - bit, 0, NONE                       # stuff bit, nothing consumed
-        return (cnt + 1 if a == bit else 0), a, 1, NONE
+            return 0, a, 1, data_ev
+        return (cnt + 1 if a == bit else 0), a, 1, data_ev
     return Machine("tx", 0, step, "stuff(%d)" % run)
 
 
@@ -291,6 +294,49 @@ def diff_manchester_decode(idle=1, error_ev=ALARM):
     return Machine("rx", (idle, 0, 0), step, "diff_manchester_decode")
 
 
+def hdlc_deframe(emit_ev=NONE, flag_ev=ALARM):
+    """HDLC receive side after NRZI decoding: remove stuffed zeros, raise
+    flag_ev on six 1s (a flag, or the start of an abort) and drop the rest
+    of the flag, so only frame bits are emitted."""
+    def step(st, a, b):
+        if st == "F":                                        # inside a flag or an abort
+            return (0 if a == 0 else "F"), 0, 0, NONE
+        if st == 5:
+            if a == 0:
+                return 0, 0, 0, NONE                          # stuffed zero
+            return "F", 0, 0, flag_ev
+        return (st + 1 if a else 0), a, 1, emit_ev
+    return Machine("rx", 0, step, "hdlc_deframe")
+
+
+def biphase_mark(idle=0, raw_on_b=False):
+    """Biphase mark code (S/PDIF, AES3): two line bits per data bit, a
+    transition at the start of every bit and one in the middle for a 1.
+    raw_on_b: while pin B is 1, each data bit is one raw half cell (preambles)."""
+    def step(st, a, b):
+        level, phase = st
+        if raw_on_b and b:
+            return (a, 0), a, 1, NONE
+        if phase == 0:
+            return (1 - level, 1), 1 - level, 0, NONE
+        lv = level ^ a
+        return (lv, 0), lv, 1, NONE
+    return Machine("tx", (idle, 0), step, "biphase_mark")
+
+
+def biphase_mark_decode(idle=0, error_ev=ALARM):
+    """Biphase mark decoder. A half cell pair with no transition at the start
+    of the bit is a code violation (error_ev); S/PDIF preambles are made of them."""
+    def step(st, a, b):
+        prev, phase, first = st
+        if phase == 0:
+            if a == prev:
+                return (a, 0, 0), 0, 0, error_ev
+            return (prev, 1, a), 0, 0, NONE
+        return (a, 0, 0), int(a != first), 1, NONE
+    return Machine("rx", (idle, 0, 0), step, "biphase_mark_decode")
+
+
 def pattern(bits, ev=SET, kind="rx", on_b=False):
     """Pass bits through unchanged and raise ev when the last len(bits) bits
     equal `bits` (KMP automaton, up to 15 bits). kind="watch" matches pin A
@@ -359,6 +405,8 @@ def builtin_tables():
         "diff_manchester_tx": diff_manchester().compile(),
         "diff_manchester_rx": diff_manchester_decode().compile(),
         "i2c_watch": i2c_watch().compile(),
+        "bmc_tx": biphase_mark().compile(),
+        "bmc_rx": biphase_mark_decode().compile(),
     }
 
 

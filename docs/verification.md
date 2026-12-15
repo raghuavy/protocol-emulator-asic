@@ -9,6 +9,7 @@ This document describes how Polyglot was verified before tapeout. Every test dri
 | Lint | Verilator `-Wall` with no waivers except unused bits | `verilator --lint-only -Wall` |
 | Directed protocol tests | UART TX and RX, SPI, I2C, WS2812, Manchester, CRC, bridging, loopback, FIFO join, IRQ handshakes, all against bus models | `test/test.py` |
 | v2 extension tests | CAN stuffing and CRC, fault injection replay, line codes, I2C target with traps, loading a program over UART | `test/test_v2.py` |
+| Held-out protocols | Six protocols drawn at random after the RTL freeze, implemented with no RTL change ([heldout.md](heldout.md)) | `test/test_heldout.py` |
 | Table proofs | Every built in automaton table: decode(encode(x)) = x, run length limits, error detection, FLAG counting, plus mutation scores | `sw/pgproof.py` |
 | Lockstep co-simulation | Every register of all four SMs, the pins, IRQ flags and FIFO levels, compared every cycle with an independent Python model on random programs | `test/pg_model.py`, `test_random_lockstep` |
 | Functional coverage | Every non-reserved instruction variant and key event must be hit by the random runs, or the test fails | `test/output/lockstep_coverage.txt` |
@@ -52,7 +53,7 @@ Each test runs both ends of a protocol on the chip, joined by a testbench wire f
 
 ## Table proofs
 
-`sw/pgproof.py` builds the product of each encoder and decoder table and explores every reachable state pair, so the results hold for every input sequence, not a sample. It proves 15 properties of the built in tables: the round trip for CAN, HDLC, USB, Manchester and differential Manchester, the maximum run length each encoder can put on the line, that each decoder alarms on the run lengths that are errors, and that the CAN tables set FLAG exactly on data bits. To show the proofs are not vacuous, it flips every bit of every decoder entry, one at a time, and counts how many behaviourally different mutants the proofs reject (CAN 162 of 172, HDLC 134 of 188, USB 158 of 220). The surviving mutants differ only in error paths that valid streams never reach.
+`sw/pgproof.py` builds the product of each encoder and decoder table and explores every reachable state pair, so the results hold for every input sequence, not a sample. It proves 18 properties of the built in tables: the round trip for CAN, HDLC, USB, Manchester, differential Manchester and biphase mark, the maximum run length each encoder can put on the line, that each decoder alarms on the run lengths that are errors, and that both CAN tables set FLAG exactly on data bits. To show the proofs are not vacuous, it flips every bit of every decoder entry, one at a time, and counts how many behaviourally different mutants the proofs reject (CAN 162 of 172, HDLC 134 of 188, USB 158 of 220). The surviving mutants differ only in error paths that valid streams never reach.
 
 ## Lockstep co-simulation
 
@@ -75,7 +76,7 @@ The lockstep model counts every executed instruction by its behavior selecting f
 
 ## Gate level simulation
 
-The Tiny Tapeout `gl_test` job reruns `test/test.py` and `test/test_v2.py` against the gate level netlist produced by the GDS flow, with the IHP cell models. The lockstep test is skipped there because it reads internal registers by name, which do not survive synthesis. Every directed protocol test runs at gate level.
+The Tiny Tapeout `gl_test` job reruns `test/test.py`, `test/test_v2.py` and `test/test_heldout.py` against the gate level netlist produced by the GDS flow, with the IHP cell models. The lockstep test is skipped there because it reads internal registers by name, which do not survive synthesis. Every directed protocol test runs at gate level.
 
 ## What is not verified
 

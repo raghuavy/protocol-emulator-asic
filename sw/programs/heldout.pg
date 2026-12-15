@@ -1,0 +1,270 @@
+; Copyright (c) 2026 Avyukt Raghuvanshi
+; SPDX-License-Identifier: Apache-2.0
+;
+; Held-out protocol study (docs/heldout.md). Written after the RTL freeze, for
+; protocols drawn at random from a fixed list. No RTL was changed for them.
+
+; ----------------------------------------------------------------------------
+; SPI target, mode 0. CS rising is caught by the automaton in WATCH mode
+; (edge_watch, ALARM on a rising edge) and traps to cs_high, wherever the
+; program is, so a transfer can end on any bit.
+;   IN base = MOSI, SCK = IN base + 1, CS = IN base + 2. OUT base = MISO.
+;   IN and OUT shift left, autopush and autopull at 8. Entry: present.
+;   TX FIFO: reply bytes. A transfer that ends on a byte boundary keeps the
+;   next reply byte on MISO; one cut in the middle of a byte drops that byte
+;   (both directions) and the next transfer starts on a fresh reply byte.
+.program spi_target
+public cs_high:
+    jmp !y partial
+    jmp !osre idle           ; the next reply byte is already on MISO
+    jmp present
+partial:
+    mov isr, null            ; drop the partial byte
+    out null, 32             ; and the rest of its reply byte
+public present:
+    out pins, 1              ; MSB of the next reply byte
+public idle:
+    set trap, 3
+    wait 0 pin 2             ; CS low
+newbyte:
+    set x, 7
+    set y, 1                 ; no bit of this byte clocked yet
+bit:
+    wait 1 pin 1             ; SCK rises: sample MOSI
+    in pins, 1
+    set y, 0
+    wait 0 pin 1             ; SCK falls: next MISO bit
+    jmp !x full
+    out pins, 1
+    jmp x-- bit
+full:
+    set y, 1
+    out pins, 1              ; MSB of the next reply byte
+    jmp newbyte
+
+; ----------------------------------------------------------------------------
+; PS/2 device to host receiver. The CRC unit (1 bit, polynomial 1) checks the
+; odd parity; a stall timeout that is armed only inside a frame recovers from
+; a device that stops in the middle of one.
+;   IN base = DATA, CLK = IN base + 1. IN shift right, no autopush.
+;   CRC: width 1, polynomial 1, source IN. TIMEOUT_VEC = lost.
+;   RX FIFO: [7:0] data, [8] parity bit, [9] 1 if the parity is right;
+;   0xFFFFFFFF for a frame the device did not finish.
+.program ps2_rx
+public start:
+.wrap_target
+    wait 0 pin 1             ; start bit
+    wait 1 pin 1
+    set trap, 1              ; frame timeout on
+    mov crc, null
+    set x, 8                 ; 8 data bits and the parity bit
+bit:
+    wait 0 pin 1             ; the device's data is valid on the falling edge
+    in pins, 1
+    wait 1 pin 1
+    jmp x-- bit
+    wait 0 pin 1             ; stop bit
+    wait 1 pin 1
+    set trap, 0
+    in crc, 1
+    in null, 22
+    push
+.wrap
+public lost:
+    mov isr, ~null
+    push
+    jmp start
+
+; ----------------------------------------------------------------------------
+; RS-485 transmitter, 9 data bits, even parity, 1 stop bit (9E1), with the
+; driver enable on side-set. DE rises one bit before the start bit, stays on
+; between back to back characters and falls one bit after the last stop bit.
+;   OUT and SET base = TX, side-set base = DE. OUT shift right. 8 ticks per bit.
+;   EXECCTRL STATUS_SEL = 0, STATUS_N = 1. CRC: width 1, polynomial 1, source OUT.
+.program rs485_tx
+.side_set 1 opt
+.wrap_target
+    pull block       side 0      ; driver off while idle
+    mov crc, null    side 1 [7]  ; driver on, one bit before the start bit
+char:
+    set pins, 0             [6]  ; start bit
+    set x, 7
+bit:
+    out pins, 1             [6]
+    jmp x-- bit
+    out pins, 1             [5]  ; 9th data bit
+    mov osr, crc            [1]
+    out pins, 1             [7]  ; even parity
+    set pins, 1             [2]  ; stop bit
+    mov x, status                ; all ones when the TX FIFO is empty
+    jmp !x more
+    nop                     [7]
+    nop                     [2]  ; driver held one bit after the stop bit
+.wrap
+more:
+    pull block
+    mov crc, null
+    jmp char
+
+; RS-485 receiver for the same format. The CRC unit (source IN) sees the 9
+; data bits and the parity bit, so it is 0 for a good character.
+;   IN base = RX. IN shift right, no autopush. 8 ticks per bit.
+;   RX FIFO: [8:0] data, [9] parity bit, [10] 1 on a parity error.
+.program rs485_rx
+.wrap_target
+    wait 0 pin 0
+    mov crc, null           [10] ; to the middle of the first data bit
+    set x, 8
+bit:
+    in pins, 1              [6]
+    jmp x-- bit
+    in pins, 1                   ; parity, then no delay, so the stop bit
+    in crc, 1                    ; is still on when the program gets to it
+    in null, 21
+    push
+    wait 1 pin 0                 ; stop bit
+.wrap
+
+; ----------------------------------------------------------------------------
+; HDLC transmitter (NRZI, as AX.25 uses it). The automaton table is
+; stuff(5, raw_on_b, stuff_first) | nrzi with FLAG = 1 on data bits; SET
+; drives the table's pin B (a link line), so flags go out raw. The CRC unit
+; makes the FCS (CRC-16/X.25). Frames share flags, and flags fill the line
+; while no frame is queued.
+;   OUT base = line, SET base = pin B, JMP_PIN = own FLAG.
+;   OUT shift right, autopull at 32. 16 ticks per bit.
+;   EXECCTRL STATUS_SEL = 0, STATUS_N = 1. Flags repeat while no frame is queued.
+;   CRC: CRC-16/X.25 (width 16, polynomial 0x8408, LSB first), source OUT.
+;   TX FIFO: 0x7E once, then per frame: a header ([15:0] data bits - 1,
+;   [31:16] 0xFFFF, the CRC preset), then the data, LSB first. The preset
+;   comes from the header because a right shifting CRC register is 32 bits
+;   wide, so `mov crc, ~null` would not give 0xFFFF.
+;   The tick counts in the comments keep every bit 16 ticks long.
+.program hdlc_tx
+public init:
+    pull block
+    mov isr, osr                 ; ISR keeps the flag pattern
+    jmp open
+.wrap_target
+bits:                            ; send X + 1 bits, counted by FLAG
+    jmp !x last
+    out pins, 1             [12]
+    jmp pin counted
+    jmp bits
+counted:
+    jmp x-- bits
+last:
+    out pins, 1             [2]
+    jmp pin done
+    jmp last                [11] ; a stuff bit went out, send the bit again
+done:                            ; phase in Y: 0 flag sent, 1 data sent, 2 FCS sent
+    jmp !y after_flag            ; from here every path takes 11 ticks
+    jmp y-- d1              [1]
+d1:
+    jmp !y after_data
+open:                            ; after the FCS, or idle: a flag
+    mov osr, isr
+    set pins, 1                  ; pin B = 1: raw
+    set x, 7
+    set y, 0                [3]
+.wrap
+after_flag:
+    mov x, status                ; all ones when no frame is queued
+    jmp !x frame
+    jmp open                     ; idle: keep sending flags
+frame:
+    set pins, 0                  ; pin B = 0: stuffing on
+    pull block                   ; header
+    out x, 16                    ; data bits - 1
+    mov crc, osr                 ; CRC preset 0xFFFF from the header
+    out null, 16                 ; OSR empty: the data autopulls
+    set y, 1                [1]
+    jmp bits
+after_data:
+    mov osr, ~crc                ; the FCS, LSB first
+    set x, 15
+    set y, 2                [3]
+    jmp bits
+
+; HDLC receiver. Table nrzi_decode | hdlc_deframe: destuffing, ALARM on six
+; 1s, rest of the flag dropped. The trap handler marks every flag.
+;   IN base = line. IN shift right, autopush at 8. 16 ticks per bit.
+;   ALARM_VEC = flag. RX FIFO: frame bytes, 0xFFFFFFFF at each flag.
+.program hdlc_rx
+public start:
+    set trap, 3
+    wait 0 pin 0                 ; first edge: the first flag's leading 0
+    nop                     [4]
+.wrap_target
+loop:
+    in pins, 1              [15]
+.wrap
+public flag:                     ; 14 ticks, so sampling stays on the 16 tick grid
+    mov isr, ~null
+    push noblock
+    set trap, 3
+    jmp loop                [10]
+
+; ----------------------------------------------------------------------------
+; S/PDIF subframe transmitter. The automaton table biphase_mark(raw_on_b)
+; does the biphase mark code; side-set drives its pin B, so the preambles go
+; out as raw half cells. The CRC unit makes the even parity bit P.
+;   OUT base = line, side-set base = pin B. OUT shift right, no autopull.
+;   CRC: width 1, polynomial 1, source OUT. 4 ticks per half cell.
+;   TX FIFO per subframe: preamble (8 half cells, the first in bit 0), then
+;   [23:0] audio sample, [24] V, [25] U, [26] C.
+.program spdif_tx
+.side_set 1 opt
+.wrap_target
+    pull block       side 1      ; preamble: raw half cells
+    set x, 6
+pre:
+    out pins, 1             [2]
+    jmp x-- pre
+    out pins, 1                  ; 8th half cell
+    pull block       side 0      ; sample word, biphase mark from here
+    mov crc, null
+    set x, 26
+bits:
+    out pins, 1             [3]  ; first half: always a transition
+    out pins, 1             [2]  ; second half: a transition for a 1
+    jmp x-- bits
+    out pins, 1             [2]  ; P, first half
+    mov osr, crc                 ; even parity of the 27 bits
+    out pins, 1             [1]  ; P, second half
+.wrap
+
+; ----------------------------------------------------------------------------
+; SWD host (serial wire debug). The host library builds transfers out of bit
+; commands; the CRC unit checks the parity of read data.
+;   OUT, SET and IN base = SWDIO, side-set base = SWCLK. OUT and IN shift right.
+;   CRC: width 1, polynomial 1, source IN.
+;   Command word: [4:0] bits - 1, [5] clear the CRC first, [6] write.
+;   A write is followed by its data word. A read pushes its bits, the first
+;   one in bit 32 - n.
+.program swd
+.side_set 1 opt
+.wrap_target
+public dispatch:
+    pull block       side 0
+    out x, 5
+    out y, 1
+    jmp !y nocrc
+    mov crc, null
+nocrc:
+    out y, 1
+    jmp !y read
+    set pindirs, 1
+    pull block
+wbit:
+    out pins, 1      side 0 [1]  ; SWDIO changes while SWCLK is low
+    jmp x-- wbit     side 1 [1]  ; the target samples on the rising edge
+    jmp dispatch     side 0
+read:
+    set pindirs, 0               ; let the target drive
+rbit:
+    nop              side 1 [1]  ; rising edge: the target drives the bit
+    in pins, 1       side 0 [1]  ; sample it at the falling edge
+    jmp x-- rbit
+    push
+.wrap

@@ -24,8 +24,9 @@ Version 2 adds four extensions ([spec](docs/extensions.md)).
 
 1. [Architecture, instruction set and register map](docs/architecture.md)
 2. [Verification](docs/verification.md)
-3. [Datasheet page](docs/info.md)
-4. [AI use](docs/ai_use.md)
+3. [Held-out protocol study](docs/heldout.md): six protocols drawn at random after the RTL freeze, all six working with no RTL change
+4. [Datasheet page](docs/info.md)
+5. [AI use](docs/ai_use.md)
 
 ## Repository layout
 
@@ -36,9 +37,10 @@ Version 2 adds four extensions ([spec](docs/extensions.md)).
 | `sw/polyglot.py` | Host library, shared by the testbench and the demo board |
 | `sw/programs/protocols.pg` | UART TX and RX, SPI, I2C, WS2812, Manchester, CRC programs |
 | `sw/programs/v2.pg` | CAN TX and RX, I2C target, UART program loader (v2 extensions) |
+| `sw/programs/heldout.pg` | SPI target, PS/2, RS-485, HDLC, S/PDIF, SWD, written after the RTL freeze |
 | `sw/pgfst.py`, `sw/pgproof.py` | Automaton table compiler and table proofs |
 | `sw/demo_board.py` | MicroPython example for the Tiny Tapeout demo board |
-| `test/` | cocotb tests (`test.py`, `test_v2.py`), bus models and the Python reference model |
+| `test/` | cocotb tests (`test.py`, `test_v2.py`, `test_heldout.py`), bus models and the Python reference model |
 
 ## Running the tests
 
@@ -48,7 +50,7 @@ sudo apt install iverilog
 cd test && make
 ```
 
-All 21 tests run in about three minutes. `python3 sw/pgproof.py` runs the table proofs. `make NUM_SM=4` runs them on the four state machine build, and `PG_SEEDS=1,2,3 PG_CYCLES=3000 make` changes the random lockstep campaign.
+All 27 tests run in about three minutes. `python3 sw/pgproof.py` runs the table proofs. `make NUM_SM=4` runs them on the four state machine build, and `PG_SEEDS=1,2,3 PG_CYCLES=3000 make` changes the random lockstep campaign.
 
 ## Writing a program
 

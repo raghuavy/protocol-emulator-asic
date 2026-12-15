@@ -19,6 +19,8 @@ Version 2 adds four extensions, all in encodings the RP2040 leaves reserved.
 3. Program writes. `mov prog` lets an SM write program memory, so the chip can load new protocols over any interface it already speaks.
 4. Seeded chaos. A per SM random generator flips line bits or jitters timing, reproducibly from a seed, for fault injection.
 
+To check that the design handles protocols it was not built for, the RTL was frozen and six protocols were then drawn at random from a list of sixteen: SPI target, PS/2, RS-485 with driver enable, HDLC, S/PDIF and SWD. All six run as programs with no hardware change.
+
 A host (the RP2040/RP2350 on the demo board) loads programs and moves data over a simple SPI port. The full architecture and register map are in docs/architecture.md in the project repository.
 
 ## How to test

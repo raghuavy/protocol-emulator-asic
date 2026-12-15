@@ -10,7 +10,7 @@ import sys
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, Lock, RisingEdge, Timer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SW = os.path.join(HERE, "..", "sw")
@@ -62,6 +62,7 @@ class Host:
     def __init__(self, dut, pins):
         self.dut = dut
         self.pins = pins
+        self.lock = Lock()      # coroutines that share the port take turns
 
     async def _byte_or_word(self, value, nbits):
         rx = 0
@@ -76,6 +77,10 @@ class Host:
         return rx
 
     async def _txn(self, cmd, words_out=None, n_in=0):
+        async with self.lock:
+            return await self._txn_locked(cmd, words_out, n_in)
+
+    async def _txn_locked(self, cmd, words_out, n_in):
         self.pins.set_ui(1, 0)
         await Timer(SCK_HALF_NS, unit="ns")
         await self._byte_or_word(cmd, 8)

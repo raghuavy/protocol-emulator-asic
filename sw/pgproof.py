@@ -221,6 +221,8 @@ def prove_builtins(verbose=True):
     check("diff manchester: roundtrip", lambda: roundtrip(t["diff_manchester_tx"], t["diff_manchester_rx"]))
     check("diff manchester: line never holds a level 3 half bits",
           lambda: max_run(t["diff_manchester_tx"]) <= 2 or _fail())
+    check("biphase mark: roundtrip", lambda: roundtrip(t["bmc_tx"], t["bmc_rx"]))
+    check("biphase mark: line never holds a level 3 half bits", lambda: max_run(t["bmc_tx"]) <= 2 or _fail())
     return results
 
 
