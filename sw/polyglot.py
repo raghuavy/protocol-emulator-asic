@@ -87,6 +87,32 @@ def chain(pairs):
     return v
 
 
+# v2 extension field packing (docs/extensions.md)
+WA_OFF, WA_TX, WA_RX, WA_WATCH = range(4)
+
+
+def wa_ctrl(mode, pin_a=0, pin_b=0, alarm_irq=None):
+    v = (mode & 3) | ((pin_a & 31) << 2) | ((pin_b & 31) << 7)
+    if alarm_irq is not None:
+        v |= ((alarm_irq & 7) << 12) | (1 << 15)
+    return v
+
+
+def trap_ctrl(alarm_vec=0, timeout_vec=0, alarm=False, timeout=0):
+    """timeout: stall limit in SM ticks (0 disables timeout traps)."""
+    return ((alarm_vec & 31) | ((timeout_vec & 31) << 5) | (int(alarm) << 10) |
+            (int(timeout != 0) << 11) | ((timeout & 0xFFFF) << 16))
+
+
+def chaos(flip_p=0, jitter_mask=0, flip_tx=False, flip_rx=False):
+    return (flip_p & 255) | ((jitter_mask & 255) << 8) | (int(flip_tx) << 16) | (int(flip_rx) << 17)
+
+
+def flag_pin(sm):
+    """Virtual pin carrying an SM's automaton FLAG."""
+    return (21, 22, 23, 15)[sm]
+
+
 # Instructions that the host can run through the INSTR register
 def i_jmp(addr):            return 0x0000 | (addr & 31)
 def i_set(dst, val):        return 0xE000 | ({"pins": 0, "x": 1, "y": 2, "pindirs": 4}[dst] << 5) | (val & 31)
@@ -186,6 +212,22 @@ class Polyglot:
         self.wr(sm_reg(sm, CRC_POLY), poly)
         self.wr(sm_reg(sm, CRC_CTRL), crcctrl(width, lsb, src_in))
         self.wr(sm_reg(sm, CRC_VAL), init)
+
+    def wa_load(self, sm, table, mode, pin_a=0, pin_b=0, alarm_irq=None, state=0):
+        """Load a pgfst Table into an SM's wire automaton and select the mode."""
+        self.wr(ext_reg(sm, WA_CTRL), 0)
+        self.wr(ext_reg(sm, WA_PTR), 0)
+        self.wr(ext_reg(sm, WA_TABLE), *table.words())
+        self.wr(ext_reg(sm, WA_STATE), state)
+        self.wr(ext_reg(sm, WA_CTRL), wa_ctrl(mode, pin_a, pin_b, alarm_irq))
+
+    def traps(self, sm, arm=True, **kw):
+        self.wr(ext_reg(sm, TRAP_CTRL), trap_ctrl(**kw))
+        self.wr(ext_reg(sm, TRAP_STAT), (int(arm) << 7) | (1 << 8))
+
+    def chaos(self, sm, seed, **kw):
+        self.wr(ext_reg(sm, RNG), seed)
+        self.wr(ext_reg(sm, CHAOS), chaos(**kw))
 
     def crc(self, sm, preset):
         width, _, _, _, xorout = CRC_PRESETS[preset]

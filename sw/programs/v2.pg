@@ -1,0 +1,181 @@
+; Copyright (c) 2026 Avyukt Raghuvanshi
+; SPDX-License-Identifier: Apache-2.0
+;
+; Programs that use the Polyglot v2 extensions (docs/extensions.md).
+
+; ----------------------------------------------------------------------------
+; CAN transmitter. The wire automaton (TX mode, pgfst can_stuff table) inserts
+; the stuff bits and the CRC unit (CRC-15, source OUT) sees only data bits,
+; so the host sends the raw frame and nothing else.
+;   OUT shift left, autopull at 32. OUT and SET base = CAN TX pin.
+;   JMP_PIN = own FLAG (the can_tx table sets FLAG after a data bit).
+;   TX FIFO: number of bits from SOF to the end of the data field minus 1,
+;   then those bits, MSB first, left aligned.
+;   16 SM ticks per bit. The stuff bit after the CRC is sent too: jmp !osre
+;   stays true while the automaton owes one.
+.program can_tx
+.wrap_target
+    pull block
+    out x, 32
+    mov crc, null
+    set wa, 0                ; stuffing starts fresh at SOF
+bits:                        ; 16 ticks per line bit
+    jmp !x lastbit
+    out pins, 1      [12]
+    jmp pin data             ; FLAG = 1: a data bit went out (0: a stuff bit)
+    jmp bits
+data:
+    jmp x-- bits
+lastbit:
+    out pins, 1      [11]
+    jmp pin crcload
+    jmp lastbit      [2]
+crcload:
+    mov osr, crc             ; CRC-15 of everything sent so far
+    out null, 17     [1]     ; wide OUTs bypass the automaton
+crcbits:
+    out pins, 1      [13]
+    jmp !osre crcmore        ; CRC bits left, or a stuff bit still owed
+    jmp tail
+crcmore:
+    jmp crcbits
+tail:
+    set pins, 1              ; recessive: delimiters, EOF, intermission
+    set y, 12
+idle:
+    jmp y-- idle     [15]
+.wrap
+
+; ----------------------------------------------------------------------------
+; CAN receiver. The automaton (RX mode, can_destuff table) drops stuff bits,
+; sets FLAG after every data bit and raises an ALARM on six equal bits. The
+; CRC unit (CRC-15, source IN) sees the data bits, so a good frame ends with
+; CRC = 0. A stuff error traps to stuff_error.
+;   IN shift left, autopush at 32. IN base = CAN RX pin, JMP_PIN = own FLAG.
+;   TX FIFO: number of data plus CRC bits minus 1, per frame.
+;   RX FIFO: the data bits (32 per word, then the rest), then the CRC
+;   register, or 0xFFFFFFFF after a stuff error.
+.program can_rx
+.wrap_target
+    pull block
+    out x, 32
+    mov crc, null
+    set wa, 0
+    set trap, 3              ; arm, drop stale alarms
+    wait 0 pin 0             ; SOF
+    nop              [6]     ; to the middle of the bit
+bit:
+    in pins, 1       [13]
+    jmp pin count            ; FLAG = 1: that was a data bit
+    jmp bit
+count:
+    jmp x-- bit
+    push
+    mov isr, crc
+    push
+    set trap, 0
+.wrap
+public stuff_error:
+    push
+    mov isr, ~null
+    push
+    set trap, 0
+    jmp 0
+
+; ----------------------------------------------------------------------------
+; I2C target (write only). The automaton watches SDA and SCL (WATCH mode,
+; i2c_watch table) and raises an ALARM on every START and STOP, which traps
+; to bus_event wherever the program is. A stall timeout traps to timeout if
+; the controller disappears in the middle of a transfer.
+;   IN base = SDA (SCL = SDA + 1), SET base = SDA, JMP_PIN = SDA.
+;   IN shift left, no autopush. SDA output value 0 (drive low via PINDIRS).
+;   TX FIFO: own address << 1. RX FIFO: received bytes, 0xFFFFFFFF after a
+;   recovered bus hang.
+.program i2c_target
+public init:
+    pull block
+    mov y, osr               ; address byte of a write to us
+public idle:
+    set trap, 3
+spin:
+    jmp spin                 ; a loop, not a stall, so idle never times out
+public bus_event:
+    set pindirs, 0           ; never hold SDA across a START or STOP
+    jmp pin idle             ; SDA high: it was a STOP
+    set trap, 3              ; START: catch the next START or STOP
+    wait 0 pin 1             ; SCL falls after the START
+    mov isr, null
+    set x, 7
+abit:
+    wait 1 pin 1
+    in pins, 1
+    wait 0 pin 1
+    jmp x-- abit
+    mov x, isr
+    jmp x!=y spin            ; not us (or a read): stay off the bus
+ack:
+    set pindirs, 1           ; ACK: pull SDA low for the 9th clock
+    wait 1 pin 1
+    wait 0 pin 1
+    set pindirs, 0
+    mov isr, null
+    set x, 7
+dbit:
+    wait 1 pin 1
+    in pins, 1
+    wait 0 pin 1
+    jmp x-- dbit
+    push noblock
+    jmp ack
+public timeout:
+    set pindirs, 0           ; let go of the bus
+    mov isr, ~null
+    push noblock             ; tell the host a hang was recovered
+    jmp idle
+
+; ----------------------------------------------------------------------------
+; UART program loader. Receives instruction words over UART (8N1, 8 SM
+; ticks per bit, low byte first) and writes them into program memory with
+; mov prog, then sets IRQ 0 so another SM can start the new code.
+;   IN base = RX pin, IN shift right, no autopush, PULL_THRESH = 8.
+;   TX FIFO: first address, then number of words minus 1.
+.program uart_loader
+    pull block
+    out x, 32                ; where to write
+    pull block
+    out y, 32                ; words left - 1
+word:
+    mov isr, null
+    wait 0 pin 0             ; low byte: start bit
+    mov osr, null    [11]    ; OSR count is the bit counter (PULL_THRESH = 8)
+lo:
+    in pins, 1
+    out null, 1      [5]
+    jmp !osre lo
+    wait 1 pin 0             ; stop bit
+    wait 0 pin 0             ; high byte
+    mov osr, null    [11]
+hi:
+    in pins, 1
+    out null, 1      [5]
+    jmp !osre hi
+    wait 1 pin 0
+    in null, 16              ; the 16 bit word to ISR[15:0]
+    mov prog, isr            ; program memory[X] = word, X++
+    jmp y-- word
+    irq set 0                ; new code is in place
+done:
+    jmp done
+
+; Payload sent over UART in the loader test: a UART transmitter that needs no
+; side-set or wrap configuration. SET and OUT base = TX pin, OUT shift right.
+.program uart_tx_plain
+start:
+    pull block
+    set pins, 0      [6]     ; start bit
+    set x, 7
+bit:
+    out pins, 1      [6]
+    jmp x-- bit
+    set pins, 1      [6]     ; stop bit
+    jmp start

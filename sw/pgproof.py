@@ -207,6 +207,7 @@ def prove_builtins(verbose=True):
     check("can: encoder never sends 6 equal bits", lambda: max_run(t["can_tx"]) <= 5 or _fail())
     check("can: decoder alarms on every 6 equal bits", lambda: detects_run(t["can_rx"], 6))
     check("can: decoder FLAG marks every emitted data bit", lambda: flag_counts(t["can_rx"]))
+    check("can: encoder FLAG marks every consumed data bit", lambda: flag_counts(t["can_tx"]))
     check("hdlc: roundtrip (NRZI + stuffing)", lambda: roundtrip(t["hdlc_tx"], t["hdlc_rx"]))
     check("hdlc: line never holds a level 7 bits (data mode)", lambda: max_run(t["hdlc_tx"]) <= 6 or _fail())
     check("hdlc: decoder alarms (flag or abort) when the line holds 7 bits",

@@ -219,13 +219,15 @@ def destuff(run=5, bit=1, emit_ev=NONE, drop_ev=NONE, error_ev=ALARM, raw_on_b=F
     return Machine("rx", 0, step, "destuff(%d)" % run)
 
 
-def can_stuff(run=5):
-    """CAN: after `run` equal bits of either value, insert the complement."""
+def can_stuff(run=5, data_ev=SET, stuff_ev=CLR):
+    """CAN: after `run` equal bits of either value, insert the complement.
+    By default FLAG = 1 after a step that sent a data bit and 0 after a
+    stuff bit, so a program can count data bits with `jmp pin`."""
     def step(st, a, b):
         last, cnt = st
         if cnt == run:
-            return (1 - last, 1), 1 - last, 0, NONE
-        return ((a, cnt + 1) if (a == last and cnt) else (a, 1)), a, 1, NONE
+            return (1 - last, 1), 1 - last, 0, stuff_ev
+        return ((a, cnt + 1) if (a == last and cnt) else (a, 1)), a, 1, data_ev
     return Machine("tx", (0, 0), step, "can_stuff(%d)" % run)
 
 

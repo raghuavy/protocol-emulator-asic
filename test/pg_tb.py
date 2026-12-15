@@ -149,6 +149,21 @@ class Host:
         await self.wr(pgl.sm_reg(sm, pgl.CRC_CTRL), pgl.crcctrl(width, lsb, src_in))
         await self.wr(pgl.sm_reg(sm, pgl.CRC_VAL), init)
 
+    async def wa_load(self, sm, table, mode, pin_a=0, pin_b=0, alarm_irq=None, state=0):
+        await self.wr(pgl.ext_reg(sm, pgl.WA_CTRL), 0)
+        await self.wr(pgl.ext_reg(sm, pgl.WA_PTR), 0)
+        await self.wr(pgl.ext_reg(sm, pgl.WA_TABLE), *table.words())
+        await self.wr(pgl.ext_reg(sm, pgl.WA_STATE), state)
+        await self.wr(pgl.ext_reg(sm, pgl.WA_CTRL), pgl.wa_ctrl(mode, pin_a, pin_b, alarm_irq))
+
+    async def traps(self, sm, arm=True, **kw):
+        await self.wr(pgl.ext_reg(sm, pgl.TRAP_CTRL), pgl.trap_ctrl(**kw))
+        await self.wr(pgl.ext_reg(sm, pgl.TRAP_STAT), (int(arm) << 7) | (1 << 8))
+
+    async def chaos(self, sm, seed, **kw):
+        await self.wr(pgl.ext_reg(sm, pgl.RNG), seed)
+        await self.wr(pgl.ext_reg(sm, pgl.CHAOS), pgl.chaos(**kw))
+
     async def crc(self, sm, preset):
         width, _, _, _, xorout = pgl.CRC_PRESETS[preset]
         return ((await self.rd(pgl.sm_reg(sm, pgl.CRC_VAL))) ^ xorout) & ((1 << width) - 1)

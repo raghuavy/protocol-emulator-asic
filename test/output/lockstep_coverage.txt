@@ -1,23 +1,23 @@
 event autopull                   8
 event autopush                   105
-event crc update                 1008
-event delay                      2404
+event crc update                 1006
+event delay                      2403
 event exec                       1362
 event flip rx                    1
 event flip tx                    15
-event prog drain                 154
+event prog drain                 153
 event prog write                 153
-event rng                        12836
-event side-set                   9173
+event rng                        12810
+event side-set                   9172
 event trap alarm                 196
 event trap timeout               850
 event wa ev=1                    2328
-event wa ev=2                    3076
+event wa ev=2                    3077
 event wa ev=3                    301
 event wa rx drop                 22
 event wa rx emit                 28
-event wa tx adv                  38
-event wa tx hold                 30
+event wa tx adv                  36
+event wa tx hold                 31
 event wa watch                   16456
 event wrap                       2587
 in src=0                         408
@@ -28,7 +28,7 @@ in src=2 (stall)                 7
 in src=3                         208
 in src=3 (stall)                 169
 in src=4                         237
-in src=5                         185
+in src=5                         159
 in src=6                         63
 in src=7                         174
 irq clear                        190
@@ -43,25 +43,24 @@ jmp cond=4                       566
 jmp cond=5                       160
 jmp cond=6                       3
 jmp cond=7                       67
-mov dst=0                        512
+mov dst=0                        505
 mov dst=0 src=0                  56
 mov dst=0 src=1                  100
 mov dst=0 src=2                  69
-mov dst=0 src=3                  10
+mov dst=0 src=3                  3
 mov dst=0 src=4                  77
 mov dst=0 src=5                  54
 mov dst=0 src=6                  144
 mov dst=0 src=7                  2
-mov dst=1                        332
+mov dst=1                        324
 mov dst=1 src=0                  80
 mov dst=1 src=2                  190
 mov dst=1 src=5                  1
-mov dst=1 src=6                  13
+mov dst=1 src=6                  5
 mov dst=1 src=7                  48
-mov dst=2                        235
+mov dst=2                        232
 mov dst=2 src=1                  66
 mov dst=2 src=2                  41
-mov dst=2 src=4                  3
 mov dst=2 src=5                  1
 mov dst=2 src=6                  124
 mov dst=3                        179
@@ -92,22 +91,22 @@ mov dst=7 src=2                  1
 mov dst=7 src=4                  194
 mov dst=7 src=5                  4
 mov dst=7 src=6                  54
-mov op=0                         165
+mov op=0                         162
 mov op=1                         844
-mov op=2                         711
-mov op=3                         1353
+mov op=2                         704
+mov op=3                         1345
 mov src=0                        235
 mov src=1                        169
 mov src=2                        312
-mov src=3                        278
-mov src=4                        275
+mov src=3                        271
+mov src=4                        272
 mov src=5                        202
-mov src=6                        603
+mov src=6                        595
 mov src=7                        999
 out dst=0                        187
 out dst=0 (stall)                213
 out dst=1                        12
-out dst=2                        134
+out dst=2                        133
 out dst=3                        164
 out dst=3 (stall)                25
 out dst=4                        75
@@ -126,18 +125,19 @@ push flag=0 block=0              154
 push flag=0 block=1              21
 push flag=0 block=1 (stall)      3283
 push flag=1 block=0              141
-set dst=0                        216
+push flag=1 block=1              48
+set dst=0                        215
 set dst=1                        74
-set dst=2                        207
+set dst=2                        205
 set dst=3                        1785
 set dst=4                        110
 set dst=5                        345
-set dst=6                        1641
+set dst=6                        1640
 set dst=7                        17
 wait src=0 pol=0                 25
-wait src=0 pol=0 (stall)         693
+wait src=0 pol=0 (stall)         694
 wait src=0 pol=1                 1
-wait src=0 pol=1 (stall)         1164
+wait src=0 pol=1 (stall)         1165
 wait src=1 pol=0                 63
 wait src=1 pol=0 (stall)         469
 wait src=1 pol=1                 96
@@ -145,5 +145,5 @@ wait src=1 pol=1 (stall)         1709
 wait src=2 pol=0                 6
 wait src=2 pol=0 (stall)         1691
 wait src=2 pol=1                 5
-wait src=2 pol=1 (stall)         2775
+wait src=2 pol=1 (stall)         2777
 wait src=3 pol=1                 15
