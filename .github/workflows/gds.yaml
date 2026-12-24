@@ -1,5 +1,10 @@
 name: gds
 
+# Design space build of one v3 option combination (sw/combos.py writes this
+# file into each combos branch). Same flow as the main gds workflow, with no
+# Pages viewer, plus a step that pushes the hardening metrics to the branch
+# res/<this branch>, so the comparison can read them with git.
+
 on:
   push:
   workflow_dispatch:
@@ -7,6 +12,9 @@ on:
 jobs:
   gds:
     runs-on: ubuntu-26.04
+    timeout-minutes: 355
+    permissions:
+      contents: write
     steps:
       - name: checkout repo
         uses: actions/checkout@v7
@@ -14,9 +22,53 @@ jobs:
           submodules: recursive
 
       - name: Build GDS
+        id: build
         uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
+
+      - name: Report metrics
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          keep = ("utilization", "instance__count", "instance__area", "die__area", "core__area",
+                  "timing__setup__ws", "timing__hold__ws", "timing__setup__tns", "timing__hold__tns",
+                  "vio__count", "drc_error", "antenna", "power__total", "clock__skew",
+                  "max_slew", "max_cap", "max_fanout", "wire_length", "lvs", "xor", "illegal_overlap")
+          out = {"branch": os.environ["GITHUB_REF_NAME"], "sha": os.environ["GITHUB_SHA"],
+                 "build": os.environ.get("BUILD_OUTCOME", ""), "files": []}
+          found = sorted(set(glob.glob("runs/*/final/metrics.json") +
+                             glob.glob("**/final/metrics.json", recursive=True)))
+          out["candidates"] = sorted(set(glob.glob("**/metrics.json", recursive=True) +
+                                         glob.glob("**/metrics.csv", recursive=True)))[:50]
+          if found:
+              m = json.load(open(found[0]))
+              out["files"].append(found[0])
+              out["metrics"] = {k: v for k, v in m.items() if any(s in k for s in keep)}
+          for f in glob.glob("tt_submission/stats/*") + glob.glob("runs/*/final/metrics.csv"):
+              out["files"].append(f)
+          os.makedirs("/tmp/res", exist_ok=True)
+          json.dump(out, open("/tmp/res/pg_metrics.json", "w"), indent=1, sort_keys=True)
+          if found:
+              os.system("cp %s /tmp/res/metrics_full.json" % found[0])
+          for f in glob.glob("tt_submission/stats/*"):
+              os.system("cp '%s' /tmp/res/" % f)
+          short = {k: out.get("metrics", {}).get(k) for k in
+                   ("design__instance__utilization", "timing__setup__ws", "timing__hold__ws",
+                    "timing__setup_vio__count", "timing__hold_vio__count")}
+          print("::notice title=pg_metrics::%s %s" % (out["build"], json.dumps(short)))
+          PY
+          cd /tmp/res
+          git init -q
+          git config user.name "polyglot-metrics"
+          git config user.email "metrics@users.noreply.github.com"
+          git add -A
+          git commit -q -m "metrics for ${GITHUB_REF_NAME} ${GITHUB_SHA}"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:refs/heads/res/${GITHUB_REF_NAME}
 
   precheck:
     needs: gds
@@ -36,12 +88,3 @@ jobs:
 
       - name: GL test
         uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
-
-  viewer:
-    needs: gds
-    runs-on: ubuntu-26.04
-    permissions:
-      pages: write # to deploy to Pages
-      id-token: write # to verify the deployment originates from an appropriate source
-    steps:
-      - uses: TinyTapeout/tt-gds-action/viewer@ttihp27a
