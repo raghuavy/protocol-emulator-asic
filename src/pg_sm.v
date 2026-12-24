@@ -412,12 +412,13 @@ module pg_sm #(
           2'd0: cond = pins_in[arg[4:0]];
           2'd1: cond = pins_in[in_base + arg[4:0]];
           2'd2: cond = irq_flags[irq_idx];
-          // source 3: `wait 1 cdr` waits for the clock recovery strobe (v3);
-          // otherwise it completes at once for either polarity
+          // source 3: `wait 1 cdr` waits for the clock recovery strobe and
+          // takes it; `wait 0 cdr` completes at once and drops a pending one
+          // (v3). Without clock recovery both complete at once, as in v2.
           default: cond = arg[7] ? (((F_CDR != 0) && cdr_en) ? cdr_rdy : 1'b1) : 1'b0;
         endcase
         stall = (cond != arg[7]);
-        c_cdr_take = (arg[6:5] == 2'd3) && arg[7];
+        c_cdr_take = (arg[6:5] == 2'd3);
         if (arg[6:5] == 2'd2 && arg[7] && !stall)
           c_irq_clr[irq_idx] = 1'b1;
       end
