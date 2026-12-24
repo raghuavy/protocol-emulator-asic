@@ -279,3 +279,137 @@ async def test_can_fbuf_retry(dut):
         await Timer(20 * P.CAN_BIT * CLK_NS, unit="ns")
     for r in report:
         dut._log.info("CAN from the frame buffer: " + r)
+
+
+# ------------------------------------------------- 10BASE-T + CPIN + IDLE
+@cocotb.test()
+async def test_10base_t_cpin_idle(dut):
+    """CPIN + IDLE: 10BASE-T with TD- the complement of TD+ on every clock and TP_IDL right
+    after the last bit (probe P2b miss, P2c partial). With FBUF the frame comes from the buffer."""
+    import zlib
+    from cocotb.triggers import FallingEdge
+    eth_ns = P.ETH_CLK_NS
+    h, pins = await start(dut, eth_ns)
+    f = await features(h)
+    if (f & (pgl.F_CPIN | pgl.F_IDLE)) != (pgl.F_CPIN | pgl.F_IDLE):
+        dut._log.info("needs CPIN and IDLE")
+        return
+    use_buf = bool(f & pgl.F_FBUF)
+    tx, fcs = V3["eth_tx_c"], P.PR["eth_fcs"]
+    td = []
+
+    async def capture():
+        while True:
+            await FallingEdge(dut.clk)
+            v = int(dut.uo_out.value)
+            td.append((v & 1, (v >> 1) & 1))
+    cocotb.start_soon(capture())
+    await h.load(tx, 0)
+    await h.load(fcs, 32)
+    await h.configure(0, tx, 0,
+                      shift=pgl.shiftctrl(autopull=True, out_right=True, fjoin_tx=True) | pgl.idle_bits(1),
+                      out_base=pgl.out(0), out_count=1, set_base=pgl.out(0), set_count=2,
+                      sideset_base=pgl.out(1))
+    await h.configure(1, fcs, 32, shift=pgl.shiftctrl(out_right=True, in_right=True))
+    await h.wr(pgl.COMP, pgl.comp_pairs([9]))
+    await h.wr(pgl.sm_reg(1, pgl.CRC_POLY), 0xEDB88320)
+    await h.wr(pgl.sm_reg(1, pgl.CRC_CTRL), pgl.crcctrl(32, True, src_in=False))
+    await h.wa_load(0, pgfst.builtin_tables()["manchester_tx"], pgl.WA_TX)
+    await h.traps(0, arm=False, timeout_vec=tx.public["end"], timeout=1)
+    await h.put(0, 20000)                               # 20000 * 16 clocks = 16 ms
+    await h.exec(0, 0x80A0)                             # pull block
+    await h.exec(0, 0xA047)                             # mov y, osr
+    flen = int(os.environ.get("PG_ETH_LEN", "124" if use_buf else "60"))
+    frame = bytes([0xFF] * 6 + [0x02, 0x00, 0x00, 0x12, 0x34, 0x56, 0x08, 0x00] + [k & 0xFF for k in range(flen - 14)])
+    words = [int.from_bytes(frame[k:k + 4], "little") for k in range(0, flen, 4)]
+    await h.enable(0b11)
+    await h.put(0, 0x55555555, 0xD5555555)              # preamble and SFD
+    await h.wr(pgl.CHAIN, pgl.chain({0: 1}))
+    if use_buf:
+        await h.wr(pgl.BUF_ADDR, 0)
+        await h.wr(pgl.BUF_DATA, len(words) - 1, *words)
+        await h.wr(pgl.buf_tx(1), pgl.buf_tx_ctrl(0, len(words) + 1))
+    else:
+        await h.put(1, len(words) - 1, *words)
+    await Timer(5, unit="us")
+    await h.wr(pgl.IRQ_FORCE, 1)
+    await Timer(int(float(os.environ.get("PG_ETH_MS", "1")) * 1e6), unit="ns")
+    tdp = [a for a, b in td]
+    bits, end = P.manchester_frame(tdp)
+    data = bytes(sum(bits[q + i] << i for i in range(8)) for q in range(0, len(bits) - 7, 8))
+    assert data[:8] == bytes([0x55] * 7 + [0xD5]), "preamble/SFD %s" % data[:8].hex()
+    assert data[8:-4] == frame, "frame differs"
+    assert data[-4:] == (zlib.crc32(frame) & 0xFFFFFFFF).to_bytes(4, "little"), "FCS"
+    first = next(i for i in range(1, len(tdp)) if tdp[i] != tdp[i - 1])
+    start_c = first - 1
+    assert all(td[i] == (0, 0) for i in range(start_c - 20, start_c)), "line not idle before the frame"
+    bad = [i for i in range(start_c, end) if td[i][1] != 1 - td[i][0]]
+    assert not bad, "TD- is not the complement of TD+ at %d clocks, first at %d" % (len(bad), bad[0] - start_c)
+    run = 0
+    while td[end + run] == (1, 0):
+        run += 1
+    assert run * eth_ns >= 250, "TP_IDL %d ns, then %s" % (run * eth_ns, td[end + run])
+    assert td[end + run] == (0, 0), "after TP_IDL the line is %s" % (td[end + run],)
+    dut._log.info("10BASE-T with CPIN and IDLE: %d byte frame%s, FCS ok, TD- the complement of TD+ on all %d "
+                  "clocks, TP_IDL %d ns starting on the clock after the last bit, then idle"
+                  % (len(frame), " from the frame buffer" if use_buf else "", end - start_c, run * eth_ns))
+
+
+# ------------------------------------------------------------- USB + CPIN
+@cocotb.test()
+async def test_usb_tx_one_sm(dut):
+    """CPIN: USB low speed host TX from one SM, D+ the gated complement of D- (the probe's P1a
+    needed SM1 just to make D+)."""
+    from cocotb.triggers import FallingEdge
+    from pgfst import stuff, nrzi, SET, CLR
+    h, pins = await start(dut, CLK_NS)
+    if not (await features(h)) & pgl.F_CPIN:
+        dut._log.info("no CPIN in this build")
+        return
+    trace = []
+
+    async def run():
+        while True:
+            await FallingEdge(dut.clk)
+            u = int(dut.uo_out.value)
+            trace.append(((u >> 1) & 1, u & 1))            # (D+ = G9, D- = G8)
+    cocotb.start_soon(run())
+    tx = V3["usb_tx_c"]
+    await h.load(tx, 0)
+    await h.configure(0, tx, 0, clk_div=P.USB_DIV,
+                      shift=pgl.shiftctrl(autopull=True, out_right=True, pull_thresh=16, fjoin_tx=True),
+                      out_base=pgl.out(0), out_count=1, set_base=pgl.out(0), set_count=1,
+                      sideset_base=pgl.out(1), jmp_pin=pgl.flag_pin(0))
+    await h.wr(pgl.COMP, pgl.comp_pairs([9]))
+    await h.wr(pgl.sm_reg(0, pgl.CRC_POLY), 0xA001)
+    await h.wr(pgl.sm_reg(0, pgl.CRC_CTRL), pgl.crcctrl(16, True, src_in=False))
+    await h.exec(0, pgl.i_set("pins", 1))              # D- high: J
+    await h.exec(0, 0xB842)                            # mov y, y side 1: the D+ gate on
+    await h.wa_load(0, (stuff(6, data_ev=SET, stuff_ev=CLR) | nrzi()).compile(), pgl.WA_TX)
+    tok = P.lsb_bits(5, 7) + P.lsb_bits(0, 4)
+    tok_bits = P.SYNC + P.lsb_bits(0x2D, 8) + tok + P.lsb_bits(P.crc5_usb(tok), 5)
+    setup = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00]
+    data_bits = P.SYNC + P.lsb_bits(0xC3, 8) + P.bytes_bits(setup)
+    await h.put(0, *P.usb_tx_words(tok_bits, False))
+    await h.enable(0b01)
+    await Timer(int(60 * P.LS_NS), unit="ns")
+    await h.wr(pgl.CTRL, 0b00)
+    await h.put(0, *P.usb_tx_words(data_bits, True))
+    await h.wr(pgl.CTRL, 0b01)
+    await Timer(int(130 * P.LS_NS), unit="ns")
+    period = P.LS_NS / CLK_NS
+    pkts = P.usb_decode(trace, period)
+    assert len(pkts) == 2, "%d packets: %s" % (len(pkts), [p["error"] for p in pkts])
+    P.check_usb_packet(pkts[0], 0x2D, tok)
+    P.check_usb_packet(pkts[1], 0xC3, P.bytes_bits(setup))
+    crc = pkts[1]["bytes"][-2] | (pkts[1]["bytes"][-1] << 8)
+    assert crc == 0x94DD, "CRC16 %04x" % crc
+    for p in pkts:
+        assert 1250 <= p["se0_ns"] <= 1500, "SE0 %d ns" % p["se0_ns"]
+        assert p["j_ns"] >= P.LS_NS
+    t0 = pkts[0]["t0"]
+    se = [i for i in range(t0, len(trace)) if trace[i] == (1, 1)]
+    assert not se, "D+ and D- both high (SE1) at %d clocks" % len(se)
+    dut._log.info("USB host TX on one SM with CPIN: token %s, DATA0 %s, SE0 %d and %d ns, SM1 free"
+                  % (" ".join("%02x" % b for b in pkts[0]["bytes"]), " ".join("%02x" % b for b in pkts[1]["bytes"]),
+                     pkts[0]["se0_ns"], pkts[1]["se0_ns"]))

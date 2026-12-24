@@ -140,3 +140,89 @@ crcbits:
     push noblock
     set pins, 1              ; TXING = 0
 .wrap
+
+; ----------------------------------------------------------------------------
+; 10BASE-T transmitter with TD- (CPIN) and TP_IDL on the first starved tick
+; (IDLE). The probe's eth_tx drove TD+ only, and its TP_IDL came from a trap 2
+; clocks after the last bit. Here G9 = TD- is the complement of G8 = TD+
+; (COMP bit 9: G9 pad = G9 AND NOT G8). Side-set holds G9 high while the
+; frame runs, so TD- is the inverse of TD+ from the first half bit, and the
+; idle level 1 that OUT drives when the frame runs out is TP_IDL with TD- low.
+;   OUT and SET base = TD+ (G8), SET count 2, side-set base G9 (1 bit).
+;   SHIFTCTRL: OUT shift right, autopull at 32, IDLE_EN, IDLE_VAL = 1.
+;   TRAP_CTRL: TIMEOUT_VEC = end, TIMEOUT = 1. Y = link pulse spacing / 16.
+;   TX FIFO: as eth_tx (preamble and SFD, then the frame from SM1 with the FCS).
+.program eth_tx_c
+.side_set 1
+public start:
+    set pins, 0      side 0
+    pull block       side 0
+    wait 1 irq 0     side 0
+    set trap, 1      side 0
+.wrap_target
+    out pins, 1      side 1  ; TD+ half bit; TD- is its complement
+.wrap
+public end:
+    set pins, 1      side 0 [4]  ; TP_IDL continues: TD+ high, TD- low
+    set pins, 0      side 0      ; idle: both low
+nlp:
+    mov x, y         side 0
+gap:
+    jmp x-- gap      side 0 [15]   ; 16 clocks a count
+    set pins, 1      side 0 [1]  ; normal link pulse on TD+, 100 ns
+    set pins, 0      side 0
+    jmp nlp          side 0
+
+; ----------------------------------------------------------------------------
+; Low-speed USB host transmitter on one SM (CPIN). The probe's usb_tx needed
+; SM1 only to make D+ as the inverse of D-. Here D- is G8 and D+ is G9 with
+; COMP bit 9 (G9 pad = G9 AND NOT G8): G9 is a gate that side-set holds at 1,
+; so D+ is the inverse of D- on the same clock, and SE0 clears it. Otherwise
+; usb_tx of probe.pg, with the side-set values flipped.
+;   OUT and SET base = D- (G8), side-set base = G9. As usb_tx otherwise.
+.program usb_tx_c
+.side_set 1 opt
+public start:
+    pull block
+    out x, 16
+    mov y, osr
+    pull block
+    mov crc, osr
+    out null, 16             ; OSR empty: the first data bit autopulls
+    set wa, 0                ; idle J, stuffing count 0
+aout:
+    out pins, 1      [6]     ; 0-6
+    jmp pin ad               ; 7
+    jmp aout         [1]     ; 8-9   a stuff bit went out
+ad:
+    jmp x-- aout     [1]     ; 8-9
+alast:
+    out pins, 1      [4]     ; 0-4   the last SYNC..payload bit
+    jmp pin adone            ; 5
+    jmp alast        [3]     ; 6-9   stuff bit: send the data bit again
+adone:
+    jmp !y tok               ; 6     no CRC16: end the packet
+    mov osr, ~crc            ; 7
+    set x, 14        [1]     ; 8-9
+bout:
+    out pins, 1      [6]
+    jmp pin bd
+    jmp bout         [1]
+bd:
+    jmp x-- bout     [1]
+blast:
+    out pins, 1      [4]
+    jmp pin tok      [1]     ; 5-6
+    jmp blast        [2]     ; 7-9
+tok:
+    jmp !osre stuff  [2]     ; 7-9   OSR is empty, so !osre means a stuff bit is owed
+eop:
+    set pins, 0 side 0 [7]   ; SE0: D- low and the D+ gate off, 21 ticks (1.40 us)
+    nop              [7]
+    nop              [4]
+    set pins, 1 side 1 [7]   ; J (D+ gate on, D+ = not D- = 0)
+    jmp start        [7]     ; at least 2 bit times of J before the next SYNC
+stuff:
+    out pins, 1      [7]     ; the owed stuff bit, no data consumed
+    jmp eop          [1]
+
