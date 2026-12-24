@@ -39,7 +39,7 @@ module tt_um_raghuavy_polyglot #(
     // 4 SM builds pass the same simulation suite.
     parameter integer NUM_SM = 2,
     // v3 options, see above. Each build of the design space sets this.
-    parameter [4:0] FEATURES = 5'b00000
+    parameter [4:0] FEATURES = 5'd11
 ) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
