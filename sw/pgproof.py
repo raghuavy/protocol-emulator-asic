@@ -30,16 +30,29 @@ flag_counts(dec)
     step that drops a bit clears it (an ALARM may replace either). RX
     programs rely on this to count data bits with `jmp pin`.
 
+exact(enc, dec)
+    The decoder raises ALARM on exactly the line sequences the encoder can
+    never produce: on the first bit where no data sequence explains the line,
+    and never before. So it catches every line error the code itself can
+    reveal. Checked by tracking, next to the decoder state, the set of
+    encoder states (and peeked data bits) consistent with the line so far.
+
+agree_until_alarm(t1, t2)
+    The two tables give the same outputs on every line sequence up to and
+    including the first ALARM (they may resynchronise differently after it).
+
 equivalent(t1, t2)
     The two tables behave identically from state 0 (used to discard
     mutants that cannot be told apart, when measuring how strong the
     proofs are).
 
     python3 pgproof.py        proves the properties of the built-in codes
+    python3 pgproof.py invert proves the decoders pgfst.invert derives
 """
 
 from collections import deque
 
+import pgfst
 from pgfst import ALARM, CLR, SET, Table, builtin_tables
 
 
@@ -193,6 +206,106 @@ def equivalent(t1, t2, bs=(0,)):
     return True
 
 
+def _enc_moves(enc, hyps, line, b):
+    """Encoder hypotheses (state, peeked bit) after one line bit."""
+    out = set()
+    for s, pk in hyps:
+        for a in ((0, 1) if pk is None else (pk,)):
+            n, o, adv, _ = _e(enc, s, a, b)
+            if o != line:
+                continue
+            if adv:
+                out.add((n, None))
+            else:
+                n2, o2, adv2, _ = _e(enc, s, 1 - a, b)
+                free = pk is None and (n2, o2, adv2) == (n, o, 0)
+                out.add((n, None if free else a))
+    return frozenset(out)
+
+
+def exact(enc, dec, bs=(0,)):
+    """Prove: dec alarms on a line sequence exactly when enc cannot produce it."""
+    init = (0, frozenset([(0, None)]))
+    seen, todo = {init}, deque([init])
+    while todo:
+        sd, hyps = todo.popleft()
+        for b in bs:
+            for line in (0, 1):
+                nd, _o, _adv, ev = _e(dec, sd, line, b)
+                nh = _enc_moves(enc, hyps, line, b)
+                if not nh:
+                    if ev != ALARM:
+                        raise ProofError("missed: line bit %d in decoder state %d cannot come from the encoder "
+                                         "(states %s) but raises no alarm" % (line, sd, sorted(h[0] for h in hyps)))
+                    continue
+                if ev == ALARM:
+                    raise ProofError("false alarm: decoder state %d, line bit %d, the encoder can be in %s"
+                                     % (sd, line, sorted(h[0] for h in nh)))
+                st = (nd, nh)
+                if st not in seen:
+                    seen.add(st)
+                    todo.append(st)
+    return {"states": len(seen)}
+
+
+def agree_until_alarm(t1, t2, bs=(0,)):
+    seen, todo = {(0, 0)}, deque([(0, 0)])
+    while todo:
+        s1, s2 = todo.popleft()
+        for b in bs:
+            for a in (0, 1):
+                n1, o1 = _obs(t1, s1, a, b)
+                n2, o2 = _obs(t2, s2, a, b)
+                if o1 != o2:
+                    return False
+                if o1[2] == ALARM:
+                    continue
+                if (n1, n2) not in seen:
+                    seen.add((n1, n2))
+                    todo.append((n1, n2))
+    return True
+
+
+# (name, encoder machine, hand written decoder in builtin_tables or None, invert options, pin B values)
+INVERT_CODES = [
+    ("can", lambda: pgfst.can_stuff(), "can_rx", dict(emit_ev=SET, drop_ev=CLR), (0,)),
+    ("hdlc", lambda: pgfst.stuff(5, raw_on_b=True) | pgfst.nrzi(), "hdlc_rx", {}, (0, 1)),
+    ("usb", lambda: pgfst.stuff(6) | pgfst.nrzi(), "usb_rx", {}, (0,)),
+    ("manchester", lambda: pgfst.manchester(), "manchester_rx", {}, (0,)),
+    ("diff manchester", lambda: pgfst.diff_manchester(), "diff_manchester_rx", {}, (0,)),
+    ("biphase mark", lambda: pgfst.biphase_mark(), "bmc_rx", {}, (0,)),
+    ("miller", lambda: pgfst.miller(), None, {}, (0,)),
+    ("fm0", lambda: pgfst.fm0(), None, {}, (0,)),
+    ("nec pulse distance", lambda: pgfst.pulse_distance(), None, {}, (0,)),
+]
+
+
+def prove_inverted(verbose=True):
+    """For every code: derive the decoder from the encoder, prove the round
+    trip and exact error detection, and compare it with the hand written one."""
+    bt = builtin_tables()
+    rows = []
+    for name, mk, hand, kw, bs in INVERT_CODES:
+        m = mk()
+        enc, dec = m.compile(), pgfst.invert(m, **kw).compile()
+        r = {"decoder states": dec.nstates}
+        for b in bs:
+            r["roundtrip b=%d" % b] = roundtrip(enc, dec, b=b)["max_lag"]
+        r["exact"] = exact(enc, dec, bs)["states"]
+        if hand:
+            h = bt[hand]
+            r["hand states"] = h.nstates
+            r["hand exact"] = exact(enc, h, bs)["states"]
+            if not agree_until_alarm(dec, h, bs):
+                raise ProofError("%s: derived and hand written decoders differ before an alarm" % name)
+            r["same as hand until alarm"] = True
+            r["same after alarm"] = equivalent(dec, h, bs)
+        rows.append((name, r))
+        if verbose:
+            print("PROVED  %-20s %s" % (name, r))
+    return rows
+
+
 def prove_builtins(verbose=True):
     t = builtin_tables()
     results = []
@@ -255,7 +368,65 @@ def mutation_score(enc_name, dec_name, extra=None):
     return killed, distinct
 
 
+def _obs_data(t, s, a, b):
+    """What a receiver acts on: the emitted data bit and the alarm. FLAG SET
+    and CLR events (checked by flag_counts) and outputs on the alarm step
+    itself are left out."""
+    n, o, adv, ev = _e(t, s, a, b)
+    al = ev == ALARM
+    return n, (0 if (al or not adv) else o, 0 if al else adv, al)
+
+
+def agree_data(t1, t2, b=0):
+    """Same data bits and alarms on every line sequence up to the first alarm."""
+    seen, todo = {(0, 0)}, deque([(0, 0)])
+    while todo:
+        s1, s2 = todo.popleft()
+        for a in (0, 1):
+            n1, o1 = _obs_data(t1, s1, a, b)
+            n2, o2 = _obs_data(t2, s2, a, b)
+            if o1 != o2:
+                return False
+            if not o1[2] and (n1, n2) not in seen:
+                seen.add((n1, n2))
+                todo.append((n1, n2))
+    return True
+
+
+def mutation_score_data(enc_name, dec_name):
+    """Flip every bit of every decoder entry. Among the mutants whose data or
+    alarms differ before the first alarm, count those roundtrip + exact
+    reject. All of them means the two proofs pin the decoder down fully."""
+    t = builtin_tables()
+    enc, dec = t[enc_name], t[dec_name]
+    killed = distinct = 0
+    for k in range(4 * dec.nstates):
+        for bit in range(8):
+            m = list(dec.entries)
+            m[k] ^= 1 << bit
+            mt = Table(dec.kind, m, 16, dec.name)
+            if agree_data(dec, mt):
+                continue
+            distinct += 1
+            try:
+                roundtrip(enc, mt)
+                exact(enc, mt)
+            except ProofError:
+                killed += 1
+    return killed, distinct
+
+
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] == ["invert"]:
+        prove_inverted()
+        for enc_name, dec_name in (("can_tx", "can_rx"), ("hdlc_tx", "hdlc_rx"), ("usb_tx", "usb_rx"),
+                                   ("manchester_tx", "manchester_rx"), ("diff_manchester_tx", "diff_manchester_rx"),
+                                   ("bmc_tx", "bmc_rx")):
+            k, d = mutation_score_data(enc_name, dec_name)
+            print("MUTANTS %-20s %3d of %3d mutants that change data or alarms before the first alarm rejected"
+                  % (dec_name, k, d))
+        sys.exit(0)
     prove_builtins()
     for enc, dec, extra in (("can_tx", "can_rx", (lambda m: detects_run(m, 6), flag_counts)),
                             ("hdlc_tx", "hdlc_rx", (lambda m: detects_run(m, 7),)),

@@ -23,7 +23,13 @@ compile() explores the reachable states, merges equivalent ones and returns
 a Table with at most 16 states, the initial state numbered 0. Table.words()
 gives the 16 words to write to WA_TABLE.
 
+invert(tx) derives the receiver from a TX machine (see its docstring), so a
+new line code needs only its encoder:
+
+    invert(stuff(6) | nrzi())      the USB receiver, alarms included
+
     python3 pgfst.py               prints the tables of the built-in codes
+    python3 pgfst.py invert        derives every decoder from its encoder
 """
 
 NONE, SET, CLR, ALARM = 0, 1, 2, 3
@@ -32,7 +38,7 @@ __all__ = ["Machine", "Table", "NONE", "SET", "CLR", "ALARM", "identity", "nrzi"
            "stuff", "destuff", "can_stuff", "can_destuff", "manchester", "manchester_decode",
            "diff_manchester", "diff_manchester_decode", "pattern", "i2c_watch", "edge_watch",
            "hdlc_deframe", "biphase_mark", "biphase_mark_decode",
-           "from_table"]
+           "from_table", "invert", "reachable", "miller", "fm0", "pulse_distance"]
 
 
 class FstError(Exception):
@@ -391,6 +397,125 @@ def edge_watch(rise_ev=SET, fall_ev=CLR, on_b=False):
     return Machine("watch", 0, step, "edge_watch")
 
 
+# ----------------------------------------------------------------- invert
+def reachable(m, bs=(0,)):
+    """Every state of machine m reachable from its initial state."""
+    seen, todo = {m.init}, [m.init]
+    while todo:
+        s = todo.pop()
+        for a in (0, 1):
+            for b in bs:
+                n = m.step(s, a, b)[0]
+                if n not in seen:
+                    seen.add(n)
+                    todo.append(n)
+    return seen
+
+
+def invert(tx, error_ev=ALARM, emit_ev=NONE, drop_ev=NONE, max_lag=4, resync="init", name=None):
+    """Derive the RX machine that undoes TX machine tx.
+
+    The decoder tracks every way the encoder could have produced the line
+    bits seen so far: a set of hypotheses (encoder state, data bits consumed
+    but not yet emitted, the data bit a non consuming step peeked at). Each
+    line bit keeps the hypotheses whose encoder step outputs that bit. When
+    all of them agree on the oldest pending data bit, the decoder emits it.
+
+      emit     the step emitted a data bit (emit_ev)
+      drop     no data bit this step: a stuff bit, the first half of a cell,
+               or a bit that is still ambiguous (drop_ev)
+      alarm    no hypothesis is left: the encoder can never produce these
+               line bits (error_ev). The decoder restarts from the encoder's
+               initial state and drops the bad bit. resync="retry" takes it
+               as the first bit after the restart instead (as the hand
+               written Manchester decoder does); it fits 16 states for the
+               two cell codes but not for CAN, HDLC or USB.
+
+    The result alarms on exactly the line sequences the encoder cannot
+    produce (pgproof.exact proves it per table). Pin B goes to the encoder
+    step unchanged, so raw_on_b encoders invert to raw_on_b decoders.
+    Raises FstError if a data bit cannot be decided within max_lag line bits
+    (the code is not uniquely decodable with bounded delay)."""
+    if tx.kind != "tx":
+        raise FstError("invert needs a TX machine")
+    if resync not in ("retry", "init"):
+        raise FstError("resync is retry or init")
+    init = frozenset([(tx.init, (), None)])
+
+    def advance(hyps, line, b):
+        out = set()
+        for s, buf, pk in hyps:
+            for a in ((0, 1) if pk is None else (pk,)):
+                n, o, adv, _ev = tx.step(s, a, b)
+                if (int(o) & 1) != line:
+                    continue
+                if adv:
+                    out.add((n, buf + (a,), None))
+                else:
+                    other = tx.step(s, 1 - a, b)
+                    free = pk is None and other[0] == n and (int(other[1]) & 1) == line and not other[2]
+                    out.add((n, buf, None if free else a))
+        return out
+
+    def step(hyps, line, b):
+        new = advance(hyps, line, b)
+        if not new:
+            if resync == "retry":
+                new = advance(init, line, b)
+            return (frozenset(new) if new else init), 0, 0, error_ev
+        heads = {buf[0] if buf else None for _s, buf, _pk in new}
+        if len(heads) == 1 and None not in heads:
+            bit = heads.pop()
+            return frozenset((s, buf[1:], pk) for s, buf, pk in new), bit, 1, emit_ev
+        if max(len(buf) for _s, buf, _pk in new) > max_lag:
+            raise FstError("%s: a data bit is still undecided after %d line bits" % (tx.name, max_lag))
+        return frozenset(new), 0, 0, drop_ev
+    return Machine("rx", init, step, name or "invert(%s)" % tx.name)
+
+
+# ------------------------------------------------- codes with no hand decoder
+def miller(idle=0):
+    """Miller code (delay modulation; RFID tags, magnetic recording): two half
+    cells per data bit. A 1 has a transition in the middle of the cell, and a
+    0 that follows a 0 has one at the start. Only the encoder is written; the
+    decoder is invert(miller())."""
+    def step(st, a, b):
+        level, phase, prev = st
+        if phase == 0:
+            lv = level ^ int(a == 0 and prev == 0)
+            return (lv, 1, prev), lv, 0, NONE
+        lv = level ^ int(a == 1)
+        return (lv, 0, a), lv, 1, NONE
+    return Machine("tx", (idle, 0, 1), step, "miller")
+
+
+def fm0(idle=1):
+    """FM0, or biphase space (EPC Gen2 tag to reader): a transition at the
+    start of every cell and another in the middle of a 0."""
+    def step(st, a, b):
+        level, phase = st
+        if phase == 0:
+            return (1 - level, 1), 1 - level, 0, NONE
+        lv = level ^ int(a == 0)
+        return (lv, 0), lv, 1, NONE
+    return Machine("tx", (idle, 0), step, "fm0")
+
+
+def pulse_distance(one_gap=3, zero_gap=1, mark=1):
+    """Pulse distance coding (NEC and most consumer IR remotes): every bit is
+    one slot of mark followed by zero_gap (0) or one_gap (1) slots of space.
+    With 562.5 us slots and the defaults this is the NEC bit format. Variable
+    length, so the decoder decides each bit one slot late."""
+    def step(st, a, b):
+        if st == 0:
+            return 1, mark, 0, NONE                          # the mark, peeking at the bit
+        gap = one_gap if a else zero_gap
+        if st >= gap:
+            return 0, 1 - mark, 1, NONE                      # last space slot: consume
+        return st + 1, 1 - mark, 0, NONE
+    return Machine("tx", 0, step, "pulse_distance")
+
+
 # ---------------------------------------------------------------- built-ins
 def builtin_tables():
     return {
@@ -411,5 +536,14 @@ def builtin_tables():
 
 
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] == ["invert"]:
+        codes = {"can": can_stuff(), "hdlc": stuff(5, raw_on_b=True) | nrzi(), "usb": stuff(6) | nrzi(),
+                 "manchester": manchester(), "diff_manchester": diff_manchester(), "bmc": biphase_mark(),
+                 "miller": miller(), "fm0": fm0(), "nec": pulse_distance()}
+        for name, m in codes.items():
+            t = (invert(m, emit_ev=SET, drop_ev=CLR) if name == "can" else invert(m)).compile()
+            print("%-20s %2d states  %s" % (name + "_rx", t.nstates, " ".join("%08x" % w for w in t.words())))
+        sys.exit(0)
     for name, t in builtin_tables().items():
         print("%-20s %2d states  %s" % (name, t.nstates, " ".join("%08x" % w for w in t.words())))

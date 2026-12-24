@@ -1,0 +1,20 @@
+; Copyright (c) 2026 Avyukt Raghuvanshi
+; SPDX-License-Identifier: Apache-2.0
+;
+; Programs for test/test_invert.py: one line bit per 16 ticks, the line code
+; done entirely by the automaton tables.
+;
+; line_tx: TX table on SM0. OUT base = line, autopull, joined TX FIFO.
+.program line_tx
+.wrap_target
+    out pins, 1             [15]
+.wrap
+
+; line_rx: RX table on SM1, started in the same cycle as line_tx. It samples
+; the middle of each line bit. IN base = line, autopush 32, joined RX FIFO.
+.program line_rx
+public start:
+    nop                     [7]
+.wrap_target
+    in pins, 1              [15]
+.wrap
