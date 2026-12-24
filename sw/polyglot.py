@@ -24,6 +24,12 @@ SM_INSTR_ADDR = INSTR   # reading INSTR gives the current PC
 # v2 extension registers, block of SM n at 0x50 + 8n (docs/extensions.md)
 WA_CTRL, WA_TABLE, WA_PTR, WA_STATE, TRAP_CTRL, TRAP_STAT, CHAOS, RNG = range(8)
 
+# v3 option registers (docs/v3.md)
+CDR, CRC_POLY1, CRC_CTRL1 = 0xD, 0xE, 0xF      # per SM
+COMP, BUF_ADDR, BUF_DATA = 0x0D, 0x0E, 0x0F     # global
+def buf_tx(sm): return 0x70 + sm               # frame buffer stream of SM n
+F_CDR, F_CPIN, F_CRCSW, F_IDLE, F_FBUF = 1, 2, 4, 8, 16
+
 CHIP_ID = 0x50474C54
 
 # Virtual GPIO numbering
@@ -108,6 +114,32 @@ def chaos(flip_p=0, jitter_mask=0, flip_tx=False, flip_rx=False):
     return (flip_p & 255) | ((jitter_mask & 255) << 8) | (int(flip_tx) << 16) | (int(flip_rx) << 17)
 
 
+def cdr_ctrl(clocks_per_bit, pin, enable=True):
+    """CDR register: bit period in system clocks (16.8 fixed point), the pin."""
+    period = int(round(clocks_per_bit * 256))
+    return (period & 0xFFFFFF) | ((pin & 31) << 24) | (int(enable) << 31)
+
+
+def comp_pairs(pins):
+    """COMP register: each listed pin k carries pin k AND NOT pin k-1."""
+    v = 0
+    for k in pins:
+        if not 1 <= k <= 14:
+            raise ValueError("complemented pins are G1..G14")
+        v |= 1 << k
+    return v
+
+
+def buf_tx_ctrl(start, words, go=True, stop=False):
+    """BUF_TX register: stream `words` words from `start` into the TX FIFO."""
+    return (start & 31) | ((words & 63) << 8) | (int(go) << 16) | (int(stop) << 17)
+
+
+def idle_bits(level):
+    """SHIFTCTRL [1:0]: drive `level` on the OUT pins while OUT waits for data."""
+    return 2 | (level & 1)
+
+
 def flag_pin(sm):
     """Virtual pin carrying an SM's automaton FLAG."""
     return (21, 22, 23, 15)[sm]
@@ -115,7 +147,7 @@ def flag_pin(sm):
 
 # Instructions that the host can run through the INSTR register
 def i_jmp(addr):            return 0x0000 | (addr & 31)
-def i_set(dst, val):        return 0xE000 | ({"pins": 0, "x": 1, "y": 2, "pindirs": 4}[dst] << 5) | (val & 31)
+def i_set(dst, val):        return 0xE000 | ({"pins": 0, "x": 1, "y": 2, "buf": 3, "pindirs": 4, "crc": 7}[dst] << 5) | (val & 31)
 def i_mov_crc_from(src):    return 0xA000 | (3 << 5) | {"null": 3, "x": 1, "y": 2}[src]
 
 

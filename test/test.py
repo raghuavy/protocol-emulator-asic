@@ -517,6 +517,12 @@ def _compare(top, chip, cycle, imem=True):
         raise AssertionError("cycle %d: %s" % (cycle, "; ".join(errs[:6])))
 
 
+# SET destinations that v3 options give a meaning (set buf = 3, set crc = 7).
+# The lockstep model has none of the v3 options, so random programs leave them
+# out when the build has them (filled in from CAPS by test_random_lockstep).
+_SET_DST_V3 = set()
+
+
 def _rand_instr(rng, linear=False):
     """Random instruction, weighted so programs keep running instead of stalling.
     linear=True avoids every kind of jump, so each instruction in the window runs."""
@@ -527,6 +533,8 @@ def _rand_instr(rng, linear=False):
         arg = (arg & 0xE0) | 1
     if op == 7 and rng.random() < 0.15:                 # set wa / set trap
         arg = (arg & 0x1F) | (rng.choice([5, 6]) << 5)
+    if op == 7 and (arg >> 5) in _SET_DST_V3:           # v3 set crc / set buf: not in the model
+        arg &= 0x1F
     if op == 5 and rng.random() < 0.06:                 # mov prog, src
         arg = 0x18 | (arg & 7)
     if op == 1 and rng.random() < 0.7:                 # WAIT mostly on toggling pins
@@ -552,6 +560,12 @@ async def test_random_lockstep(dut):
         rng = random.Random(seed)
         h, pins = await start(dut)
         nsm = await num_sm(h)
+        feat = ((await h.rd(0x0C)) >> 12) & 0xF          # v3 options in CAPS [15:12]
+        _SET_DST_V3.clear()
+        if feat & 0x4:
+            _SET_DST_V3.add(7)
+        if (await h.rd(0x0E)) >> 24:                      # a frame buffer
+            _SET_DST_V3.add(3)
         if not cycles:
             cycles = 3200 // nsm                 # same SM-cycle budget for every build
         linear = seed % 2 == 0

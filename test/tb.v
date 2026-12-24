@@ -30,7 +30,11 @@ module tb ();
 `ifndef PG_NUM_SM
 `define PG_NUM_SM 2
 `endif
+`ifdef PG_FEATURES
+  tt_um_raghuavy_polyglot #(.NUM_SM(`PG_NUM_SM), .FEATURES(`PG_FEATURES)) user_project (
+`else
   tt_um_raghuavy_polyglot #(.NUM_SM(`PG_NUM_SM)) user_project (
+`endif
 `endif
       .ui_in  (ui_in),    // Dedicated inputs
       .uo_out (uo_out),   // Dedicated outputs

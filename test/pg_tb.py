@@ -59,9 +59,10 @@ class Pins:
 class Host:
     """Async version of polyglot.Polyglot, bit banging the host SPI port."""
 
-    def __init__(self, dut, pins):
+    def __init__(self, dut, pins, sck_half_ns=SCK_HALF_NS):
         self.dut = dut
         self.pins = pins
+        self.sck_half = sck_half_ns
         self.lock = Lock()      # coroutines that share the port take turns
 
     async def _byte_or_word(self, value, nbits):
@@ -69,10 +70,10 @@ class Host:
         for i in range(nbits - 1, -1, -1):
             self.pins.set_ui(2, (value >> i) & 1)       # MOSI
             self.pins.set_ui(0, 0)
-            await Timer(SCK_HALF_NS, unit="ns")
+            await Timer(self.sck_half, unit="ns")
             rx = (rx << 1) | bit(self.dut.uo_out.value, 7)  # sample MISO before rising edge
             self.pins.set_ui(0, 1)
-            await Timer(SCK_HALF_NS, unit="ns")
+            await Timer(self.sck_half, unit="ns")
         self.pins.set_ui(0, 0)
         return rx
 
@@ -82,7 +83,7 @@ class Host:
 
     async def _txn_locked(self, cmd, words_out, n_in):
         self.pins.set_ui(1, 0)
-        await Timer(SCK_HALF_NS, unit="ns")
+        await Timer(self.sck_half, unit="ns")
         await self._byte_or_word(cmd, 8)
         result = []
         if words_out is not None:
@@ -90,9 +91,9 @@ class Host:
                 await self._byte_or_word(w, 32)
         for _ in range(n_in):
             result.append(await self._byte_or_word(0, 32))
-        await Timer(SCK_HALF_NS, unit="ns")
+        await Timer(self.sck_half, unit="ns")
         self.pins.set_ui(1, 1)
-        await Timer(4 * SCK_HALF_NS, unit="ns")
+        await Timer(4 * self.sck_half, unit="ns")
         return result
 
     async def wr(self, addr, *words):
@@ -174,15 +175,16 @@ class Host:
         return ((await self.rd(pgl.sm_reg(sm, pgl.CRC_VAL))) ^ xorout) & ((1 << width) - 1)
 
 
-async def start(dut):
-    cocotb.start_soon(Clock(dut.clk, CLK_NS, unit="ns").start())
+async def start(dut, clk_ns=CLK_NS):
+    """Clock, reset and a host. The host SPI runs at clk/10 for any clk_ns."""
+    cocotb.start_soon(Clock(dut.clk, clk_ns, unit="ns").start())
     pins = Pins(dut)
     dut.ena.value = 1
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
     await ClockCycles(dut.clk, 5)
-    return Host(dut, pins), pins
+    return Host(dut, pins, 5 * clk_ns), pins
 
 
 # ------------------------------------------------------------------ pin access

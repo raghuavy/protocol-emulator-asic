@@ -415,7 +415,7 @@ async def test_v2_registers(dut):
     """CAPS reports the extensions; extension registers read back; rng seeds."""
     h, pins = await start(dut)
     caps = await h.rd(CAPS)
-    assert (caps >> 8) & 0xFF == 0x0F
+    assert (caps >> 8) & 0x0F == 0x0F          # [15:12] are the v3 options
     nsm = caps & 0xFF
     for sm in range(nsm):
         await h.wr(pgl.ext_reg(sm, pgl.WA_CTRL), pgl.wa_ctrl(pgl.WA_WATCH, 5, 9, alarm_irq=3))

@@ -66,7 +66,8 @@ _IN_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "crc": 4, "rnd": 5, "isr": 6, "
 _OUT_DST = {"pins": 0, "x": 1, "y": 2, "null": 3, "pindirs": 4, "pc": 5, "isr": 6, "exec": 7}
 _MOV_DST = {"pins": 0, "x": 1, "y": 2, "crc": 3, "exec": 4, "pc": 5, "isr": 6, "osr": 7}
 _MOV_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "crc": 4, "status": 5, "isr": 6, "osr": 7}
-_SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4, "wa": 5, "trap": 6}
+_SET_DST = {"pins": 0, "x": 1, "y": 2, "buf": 3, "pindirs": 4, "wa": 5, "trap": 6, "crc": 7}
+# v3: set buf (frame buffer stream: 1 rewind, 2 stop), set crc (bank and preset)
 
 
 def _strip_comment(line):
@@ -223,8 +224,9 @@ class _Parser:
             pol = self.value(args[0], prog)
             src = args[1]
             rel = len(args) > 3 and args[3] == "rel"
-            idx = self.value(args[2], prog)
-            srcs = {"gpio": 0, "pin": 1, "irq": 2}
+            # v3: `wait 1 cdr` waits for the clock recovery strobe (source 3)
+            idx = self.value(args[2], prog) if len(args) > 2 else 0
+            srcs = {"gpio": 0, "pin": 1, "irq": 2, "cdr": 3}
             if src not in srcs:
                 raise AsmError("bad wait source")
             if src == "irq":
@@ -313,7 +315,7 @@ class _Parser:
 
 
 _ALL_KEYWORDS = set(_JMP_COND) | set(_IN_SRC) | set(_OUT_DST) | set(_MOV_DST) | \
-    set(_MOV_SRC) | set(_SET_DST) | {"prog", "gpio", "pin", "irq", "rel", "set", "wait", "clear", "nowait",
+    set(_MOV_SRC) | set(_SET_DST) | {"prog", "gpio", "pin", "irq", "cdr", "rel", "set", "wait", "clear", "nowait",
                      "iffull", "ifempty", "block", "noblock"}
 
 

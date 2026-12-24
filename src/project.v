@@ -13,6 +13,14 @@
  * Version 2 adds a wire automaton, traps, program writes from state
  * machines and seeded chaos to every SM (docs/extensions.md).
  *
+ * Version 3 options (docs/v3.md), chosen by the FEATURES bits; with all of
+ * them 0 the design is version 2:
+ *   [0] CDR    clock recovery per SM
+ *   [1] CPIN   complemented output pins (pin k = pin k AND NOT pin k-1)
+ *   [2] CRCSW  a second CRC configuration per SM, switched by `set crc`
+ *   [3] IDLE   idle level on the OUT pins while OUT waits for data
+ *   [4] FBUF   a 32 x 32 bit frame buffer that streams into TX FIFOs
+ *
  * Pins
  *   ui_in[0]    host SCK          ui_in[7:3]  G16..G20 (inputs)
  *   ui_in[1]    host CS_N         uo_out[6:0] G8..G14  (outputs)
@@ -29,7 +37,9 @@ module tt_um_raghuavy_polyglot #(
     // are the same for every value. The taped out configuration uses 2, which
     // routes comfortably in 8x4 tiles on the three signal metal layers; all
     // 4 SM builds pass the same simulation suite.
-    parameter integer NUM_SM = 2
+    parameter integer NUM_SM = 2,
+    // v3 options, see above. Each build of the design space sets this.
+    parameter [4:0] FEATURES = 5'b00000
 ) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -43,6 +53,12 @@ module tt_um_raghuavy_polyglot #(
 
   localparam [31:0] CHIP_ID = 32'h5047_4C54;  // "PGLT"
   localparam [3:0]  SM_MASK = (NUM_SM >= 4) ? 4'hF : ((4'd1 << NUM_SM) - 4'd1);
+  localparam integer F_CDR   = FEATURES[0] ? 1 : 0;
+  localparam integer F_CPIN  = FEATURES[1] ? 1 : 0;
+  localparam integer F_CRCSW = FEATURES[2] ? 1 : 0;
+  localparam integer F_IDLE  = FEATURES[3] ? 1 : 0;
+  localparam integer F_FBUF  = FEATURES[4] ? 1 : 0;
+  localparam integer FB_WORDS = 32;
 
   // ---------------------------------------------------------------------------
   // Pad input synchronizers
@@ -63,12 +79,28 @@ module tt_um_raghuavy_polyglot #(
   reg  [31:0] gpio_out;
   reg  [31:0] gpio_oe;
 
+  // v3 complemented pins: with COMP bit k set, pad k carries
+  // gpio_out[k] AND NOT gpio_out[k-1] (k = 1..14), so one SM drives a
+  // differential pair, and clearing pin k idles both lines low.
+  reg  [14:1] comp;
+  wire [31:0] pad_out;
+  genvar k;
+  generate
+    for (k = 0; k < 32; k = k + 1) begin : g_pad
+      if (F_CPIN != 0 && k >= 1 && k <= 14) begin : g_c
+        assign pad_out[k] = comp[k] ? (gpio_out[k] & ~gpio_out[k-1]) : gpio_out[k];
+      end else begin : g_n
+        assign pad_out[k] = gpio_out[k];
+      end
+    end
+  endgenerate
+
   wire [3:0]  wa_flags;                      // automaton FLAG of each SM
   wire [31:0] pins_in = {gpio_out[31:24],   // G24..G31 internal links
                          wa_flags[2:0],     // G21..G23 automaton flags SM0..SM2
                          ui_s2,             // G16..G20
                          wa_flags[3],       // G15 automaton flag SM3
-                         gpio_out[14:8],    // G8..G14 read back outputs
+                         pad_out[14:8],     // G8..G14 read back outputs
                          uio_s2};           // G0..G7
 
   // ---------------------------------------------------------------------------
@@ -104,6 +136,9 @@ module tt_um_raghuavy_polyglot #(
   wire        is_ext   = (bus_addr[6:3] >= 4'hA) && (ext_idx < NUM_SM[3:0]);
   wire [1:0]  ext_sel  = ext_idx[1:0];
   wire [2:0]  ext_off  = bus_addr[2:0];
+  // v3 frame buffer stream control: SM n at 0x70 + n
+  wire        is_bst   = (F_FBUF != 0) && (bus_addr[6:2] == 5'b11100) && ({2'b0, bus_addr[1:0]} < NUM_SM[3:0]);
+  wire [1:0]  bst_sel  = bus_addr[1:0];
 
   // ---------------------------------------------------------------------------
   // Global registers
@@ -115,6 +150,24 @@ module tt_um_raghuavy_polyglot #(
   reg  [5:0]  instr_ptr;
   reg  [15:0] chain_cfg;
   reg  [1023:0] imem;   // 64 x 16 bit program memory, entry n at [16n+15:16n]
+
+  // v3 frame buffer: host port through BUF_ADDR / BUF_DATA, one shared read
+  // port that the host and the SM streams take turns on
+  reg  [32*FB_WORDS-1:0] fbuf;
+  reg  [4:0]  fb_hptr;
+  wire [3:0]  bs_req;                       // SM n's stream wants a word
+  wire [19:0] bs_ptr;                       // SM n's stream read pointer
+  wire        fb_host = (F_FBUF != 0) && is_glob && (bus_addr[3:0] == 4'hF);
+  wire [3:0]  bs_grant;
+  assign bs_grant[0] = !fb_host && bs_req[0];
+  assign bs_grant[1] = !fb_host && bs_req[1] && !bs_req[0];
+  assign bs_grant[2] = !fb_host && bs_req[2] && !(|bs_req[1:0]);
+  assign bs_grant[3] = !fb_host && bs_req[3] && !(|bs_req[2:0]);
+  wire [4:0]  fb_raddr = fb_host     ? fb_hptr :
+                         bs_grant[0] ? bs_ptr[4:0]   :
+                         bs_grant[1] ? bs_ptr[9:5]   :
+                         bs_grant[2] ? bs_ptr[14:10] : bs_ptr[19:15];
+  wire [31:0] fb_rdata = (F_FBUF != 0) ? fbuf[32*fb_raddr +: 32] : 32'd0;
 
   wire [7:0]  sm_irq_set [0:3];
   wire [7:0]  sm_irq_clr [0:3];
@@ -153,6 +206,8 @@ module tt_um_raghuavy_polyglot #(
       chain_cfg      <= 16'd0;
       irq_flags      <= 8'd0;
       imem           <= 1024'd0;
+      comp           <= 14'd0;
+      fb_hptr        <= 5'd0;
     end else begin
       sm_restart     <= 4'd0;
       clkdiv_restart <= 4'd0;
@@ -167,11 +222,26 @@ module tt_um_raghuavy_polyglot #(
       if (imem_we)
         imem[16*imem_wa +: 16] <= imem_wd;
       if (g_wr && reg_off == 4'hB) chain_cfg <= bus_wdata[15:0] & 16'h7777;
+      if (F_CPIN != 0 && g_wr && reg_off == 4'hD) comp <= bus_wdata[14:1];
+      if (F_FBUF != 0) begin
+        if (g_wr && reg_off == 4'hE)
+          fb_hptr <= bus_wdata[4:0];
+        if (g_wr && reg_off == 4'hF)
+          fb_hptr <= fb_hptr + 5'd1;
+        if (bus_rd_ack && fb_host)
+          fb_hptr <= fb_hptr + 5'd1;
+      end
       irq_flags <= (irq_flags & ~(host_irq_clr | sm_irq_clr[0] | sm_irq_clr[1] |
                                   sm_irq_clr[2] | sm_irq_clr[3]))
                  | host_irq_force | sm_irq_set[0] | sm_irq_set[1]
                  | sm_irq_set[2] | sm_irq_set[3];
     end
+  end
+
+  // the buffer words have no reset
+  always @(posedge clk) begin
+    if (F_FBUF != 0 && g_wr && reg_off == 4'hF)
+      fbuf[32*fb_hptr +: 32] <= bus_wdata;
   end
 
   // ---------------------------------------------------------------------------
@@ -187,6 +257,7 @@ module tt_um_raghuavy_polyglot #(
   wire [127:0] sm_out_mask, sm_out_val, sm_dir_mask, sm_dir_val;
   wire [127:0] sm_rdata;            // per SM register read data
   wire [127:0] ext_rdata;           // per SM extension register read data
+  wire [127:0] bst_rdata;           // per SM frame buffer stream register
   wire [3:0]   sm_rx_full_f, sm_rx_empty_f, sm_tx_full_f, sm_tx_empty_f;
   wire [15:0]  sm_tx_lvl, sm_rx_lvl;
 
@@ -217,6 +288,9 @@ module tt_um_raghuavy_polyglot #(
       assign sm_pwa[6*i+:6]      = 6'd0;
       assign sm_pwd[16*i+:16]    = 16'd0;
       assign ext_rdata[32*i+:32] = 32'd0;
+      assign bs_req[i]           = 1'b0;
+      assign bs_ptr[5*i+:5]      = 5'd0;
+      assign bst_rdata[32*i+:32] = 32'd0;
     end
     for (i = 0; i < NUM_SM; i = i + 1) begin : g_sm
       // ------------------------------------------------ config registers
@@ -245,6 +319,14 @@ module tt_um_raghuavy_polyglot #(
       reg [15:0] trap_to;
       reg [7:0]  flip_p, jit_mask;
       reg        flip_tx, flip_rx;
+      // v3 config
+      reg [23:0] cdr_period;
+      reg [4:0]  cdr_pin;
+      reg        cdr_en;
+      reg [31:0] crc1_poly;
+      reg        crc1_en, crc1_src, crc1_dir;
+      reg [4:0]  crc1_width_m1;
+      reg        idle_en, idle_val;
 
       wire sel   = is_sm && (sm_sel == i);
       wire wr    = bus_wr && sel;
@@ -330,6 +412,16 @@ module tt_um_raghuavy_polyglot #(
           crc_width_m1 <= 5'd31;
           prog_base    <= 6'd0;
           fifo_clear   <= 1'b0;
+          cdr_period   <= 24'd0;
+          cdr_pin      <= 5'd0;
+          cdr_en       <= 1'b0;
+          crc1_poly    <= 32'd0;
+          crc1_en      <= 1'b0;
+          crc1_src     <= 1'b0;
+          crc1_dir     <= 1'b0;
+          crc1_width_m1 <= 5'd31;
+          idle_en      <= 1'b0;
+          idle_val     <= 1'b0;
         end else begin
           fifo_clear <= 1'b0;
           if (wr) begin
@@ -354,6 +446,10 @@ module tt_um_raghuavy_polyglot #(
                 autopull     <= bus_wdata[17];
                 autopush     <= bus_wdata[16];
                 fifo_clear   <= 1'b1;            // changing the FIFO setup empties them
+                if (F_IDLE != 0) begin
+                  idle_en  <= bus_wdata[1];
+                  idle_val <= bus_wdata[0];
+                end
               end
               4'h5: pinctrl <= bus_wdata;
               4'h7: crc_poly <= bus_wdata;
@@ -364,6 +460,18 @@ module tt_um_raghuavy_polyglot #(
                 crc_width_m1 <= bus_wdata[12:8];
               end
               4'hC: prog_base <= bus_wdata[5:0];
+              4'hD: if (F_CDR != 0) begin
+                cdr_period <= bus_wdata[23:0];
+                cdr_pin    <= bus_wdata[28:24];
+                cdr_en     <= bus_wdata[31];
+              end
+              4'hE: if (F_CRCSW != 0) crc1_poly <= bus_wdata;
+              4'hF: if (F_CRCSW != 0) begin
+                crc1_en       <= bus_wdata[0];
+                crc1_src      <= bus_wdata[1];
+                crc1_dir      <= bus_wdata[2];
+                crc1_width_m1 <= bus_wdata[12:8];
+              end
               default: ;
             endcase
           end
@@ -379,13 +487,62 @@ module tt_um_raghuavy_polyglot #(
       wire        sm_tx_pop, sm_rx_push;
       wire [31:0] sm_rx_wdata;
 
-      // Host side TX input: host writes, or the chain source's RX head
-      wire        host_tx_wr   = wr && (reg_off == 4'h0) && !chain_en;
-      wire        tx_in_push   = chain_en ? chain_xfer[i] : host_tx_wr;
-      wire [31:0] tx_in_data   = chain_en ? hrx_data[32*chain_src +: 32] : bus_wdata;
+      // v3 frame buffer stream into this SM's TX FIFO: BUF_TX at 0x70 + i
+      reg  [4:0]  bs_start, bs_ptr_r;
+      reg  [5:0]  bs_len, bs_left;
+      reg         bs_busy;
+      wire        sm_buf_cmd;
+      wire [1:0]  sm_buf_arg;
+      wire        bst_wr    = bus_wr && is_bst && (bst_sel == i);
+      wire        bs_rewind = (F_FBUF != 0) && sm_buf_cmd && sm_buf_arg[0] && (bs_len != 6'd0);
+      wire        bs_push   = bs_grant[i];
+      assign bs_req[i]      = (F_FBUF != 0) && bs_busy && !htx_full[i];
+      assign bs_ptr[5*i+:5] = bs_ptr_r;
+      assign bst_rdata[32*i+:32] = (F_FBUF != 0) ?
+          {bs_left, 1'b0, bs_ptr_r, 3'd0, bs_busy, 2'd0, bs_len, 3'd0, bs_start} : 32'd0;
+
+      always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+          bs_start <= 5'd0;
+          bs_len   <= 6'd0;
+          bs_busy  <= 1'b0;
+          bs_ptr_r <= 5'd0;
+          bs_left  <= 6'd0;
+        end else if (F_FBUF != 0) begin
+          if (bst_wr) begin
+            bs_start <= bus_wdata[4:0];
+            bs_len   <= (bus_wdata[13:8] > 6'd32) ? 6'd32 : bus_wdata[13:8];
+          end
+          if (bst_wr && bus_wdata[17]) begin
+            bs_busy <= 1'b0;
+          end else if (bst_wr && bus_wdata[16] && bus_wdata[13:8] != 6'd0) begin
+            bs_busy  <= 1'b1;
+            bs_ptr_r <= bus_wdata[4:0];
+            bs_left  <= (bus_wdata[13:8] > 6'd32) ? 6'd32 : bus_wdata[13:8];
+          end else if (bs_rewind) begin
+            bs_busy  <= 1'b1;
+            bs_ptr_r <= bs_start;
+            bs_left  <= bs_len;
+          end else if (sm_buf_cmd && sm_buf_arg[1]) begin
+            bs_busy <= 1'b0;
+          end else if (bs_push) begin
+            bs_ptr_r <= bs_ptr_r + 5'd1;
+            bs_left  <= bs_left - 6'd1;
+            bs_busy  <= (bs_left != 6'd1);
+          end
+        end
+      end
+
+      // Host side TX input: the frame buffer stream, host writes, or the chain
+      // source's RX head. While a stream runs, host writes and the chain wait.
+      wire        host_tx_wr   = wr && (reg_off == 4'h0) && !chain_en && !bs_busy;
+      wire        tx_in_push   = bs_busy ? bs_push : (chain_en ? chain_xfer[i] : host_tx_wr);
+      wire [31:0] tx_in_data   = bs_busy ? fb_rdata :
+                                 (chain_en ? hrx_data[32*chain_src +: 32] : bus_wdata);
       wire        host_rx_rd   = bus_rd_ack && sel && (reg_off == 4'h1);
       wire        rx_out_pop   = host_rx_rd || chain_pop[i];
 
+      wire        jr = fjoin_rx && !fjoin_tx;
       // join_tx: host -> F1 -> F0 -> SM     join_rx: SM -> F0 -> F1 -> host
       wire xfer_jt = fjoin_tx && !f1_empty && !f0_full;
       wire xfer_jr = fjoin_rx && !fjoin_tx && !f0_empty && !f1_full;
@@ -398,14 +555,17 @@ module tt_um_raghuavy_polyglot #(
       assign f1_wdata = fjoin_tx ? tx_in_data : (fjoin_rx ? f0_rdata : sm_rx_wdata);
       assign f1_pop   = fjoin_tx ? xfer_jt : rx_out_pop;
 
-      pg_fifo u_f0 (.clk(clk), .rst_n(rst_n), .clear(fifo_clear),
+      // a rewind empties the TX FIFO (F0, and F1 too when TX is joined)
+      wire f0_clear = fifo_clear || (bs_rewind && !jr);
+      wire f1_clear = fifo_clear || (bs_rewind && fjoin_tx);
+
+      pg_fifo u_f0 (.clk(clk), .rst_n(rst_n), .clear(f0_clear),
                     .push(f0_push), .wdata(f0_wdata), .pop(f0_pop),
                     .rdata(f0_rdata), .full(f0_full), .empty(f0_empty), .level(f0_level));
-      pg_fifo u_f1 (.clk(clk), .rst_n(rst_n), .clear(fifo_clear),
+      pg_fifo u_f1 (.clk(clk), .rst_n(rst_n), .clear(f1_clear),
                     .push(f1_push), .wdata(f1_wdata), .pop(f1_pop),
                     .rdata(f1_rdata), .full(f1_full), .empty(f1_empty), .level(f1_level));
 
-      wire        jr = fjoin_rx && !fjoin_tx;
       wire        sm_tx_empty = jr ? 1'b1 : f0_empty;
       wire [31:0] sm_tx_data  = f0_rdata;
       wire        sm_rx_full  = fjoin_tx ? 1'b1 : (jr ? f0_full : f1_full);
@@ -417,7 +577,7 @@ module tt_um_raghuavy_polyglot #(
       assign hrx_empty[i]       = fjoin_tx ? 1'b1 : f1_empty;
       assign hrx_data[32*i+:32] = f1_rdata;
       assign htx_full[i]        = jr ? 1'b1 : (fjoin_tx ? f1_full : f0_full);
-      assign chain_xfer[i]      = chain_en && !hrx_empty[chain_src] && !htx_full[i];
+      assign chain_xfer[i]      = chain_en && !bs_busy && !hrx_empty[chain_src] && !htx_full[i];
       assign chain_pop[i]       = (chain_xfer[0] && chain_cfg[1:0]   == i) ||
                                   (chain_xfer[1] && chain_cfg[5:4]   == i) ||
                                   (chain_xfer[2] && chain_cfg[9:8]   == i) ||
@@ -447,12 +607,13 @@ module tt_um_raghuavy_polyglot #(
       wire        pwv;
       wire [5:0]  pwa;
       wire [15:0] pwd;
+      wire        cdr_rdy, crc_bank;
       assign wa_flags[i]      = wa_flag;
       assign sm_pwv[i]        = pwv;
       assign sm_pwa[6*i+:6]   = pwa;
       assign sm_pwd[16*i+:16] = pwd;
 
-      pg_sm #(.SM_ID(i)) u_sm (
+      pg_sm #(.SM_ID(i), .F_CDR(F_CDR), .F_CRCSW(F_CRCSW), .F_IDLE(F_IDLE)) u_sm (
           .clk            (clk),
           .rst_n          (rst_n),
           .enable         (sm_en[i]),
@@ -544,7 +705,23 @@ module tt_um_raghuavy_polyglot #(
           .flip_rx        (flip_rx),
           .host_rng_wr    (xwr && (ext_off == 3'd7)),
           .host_rng_wdata (bus_wdata),
-          .rng            (rng)
+          .rng            (rng),
+          .cdr_en         (cdr_en),
+          .cdr_pin        (cdr_pin),
+          .cdr_period     (cdr_period),
+          .cdr_rdy        (cdr_rdy),
+          .crc1_poly      (crc1_poly),
+          .crc1_en        (crc1_en),
+          .crc1_src       (crc1_src),
+          .crc1_dir       (crc1_dir),
+          .crc1_width_m1  (crc1_width_m1),
+          .host_bank_wr   ((F_CRCSW != 0) && wr && (reg_off == 4'hF)),
+          .host_bank      (bus_wdata[31]),
+          .crc_bank       (crc_bank),
+          .idle_en        (idle_en),
+          .idle_val       (idle_val),
+          .buf_cmd        (sm_buf_cmd),
+          .buf_arg        (sm_buf_arg)
       );
 
       // ------------------------------------------------ extension read mux
@@ -572,7 +749,7 @@ module tt_um_raghuavy_polyglot #(
           4'h3: rd = {stalled, side_en, side_pindir, jmp_pin, 7'd0, wrap_top,
                       wrap_bottom, 2'd0, status_sel, status_n};
           4'h4: rd = {fjoin_rx, fjoin_tx, pull_thresh, push_thresh, out_shiftdir,
-                      in_shiftdir, autopull, autopush, 16'd0};
+                      in_shiftdir, autopull, autopush, 14'd0, idle_en, idle_val};
           4'h5: rd = pinctrl;
           4'h6: rd = {27'd0, pc};
           4'h7: rd = crc_poly;
@@ -581,6 +758,9 @@ module tt_um_raghuavy_polyglot #(
           4'hA: rd = x_out;
           4'hB: rd = y_out;
           4'hC: rd = {26'd0, prog_base};
+          4'hD: rd = (F_CDR != 0) ? {cdr_en, cdr_rdy, 1'b0, cdr_pin, cdr_period} : 32'd0;
+          4'hE: rd = crc1_poly;
+          4'hF: rd = (F_CRCSW != 0) ? {crc_bank, 18'd0, crc1_width_m1, 5'd0, crc1_dir, crc1_src, crc1_en} : 32'd0;
           default: rd = 32'd0;
         endcase
       end
@@ -629,17 +809,24 @@ module tt_um_raghuavy_polyglot #(
         4'h3: bus_rdata = flevel;
         4'h4: bus_rdata = {24'd0, irq_flags};
         4'h6: bus_rdata = {26'd0, instr_ptr};
-        4'h8: bus_rdata = gpio_out;
+        4'h8: bus_rdata = pad_out;
         4'h9: bus_rdata = gpio_oe;
         4'hA: bus_rdata = pins_in;
         4'hB: bus_rdata = {16'd0, chain_cfg};
-        4'hC: bus_rdata = {8'd64, 8'd4, 8'h0F, NUM_SM[7:0]};  // CAPS: imem depth, FIFO depth, extensions, SM count
+        // CAPS: imem depth, FIFO depth, extensions (v2 0x0F, v3 options in [7:4]), SM count
+        4'hC: bus_rdata = {8'd64, 8'd4, FEATURES[3:0], 4'hF, NUM_SM[7:0]};
+        4'hD: bus_rdata = (F_CPIN != 0) ? {17'd0, comp, 1'b0} : 32'd0;
+        // BUF_ADDR: [31:24] buffer words (0 when there is no buffer), [4:0] pointer
+        4'hE: bus_rdata = (F_FBUF != 0) ? {FB_WORDS[7:0], 19'd0, fb_hptr} : 32'd0;
+        4'hF: bus_rdata = fb_rdata;
         default: bus_rdata = 32'd0;
       endcase
     end else if (is_sm) begin
       bus_rdata = sm_rdata[32*sm_sel+:32];
     end else if (is_ext) begin
       bus_rdata = ext_rdata[32*ext_sel+:32];
+    end else if (is_bst) begin
+      bus_rdata = bst_rdata[32*bst_sel+:32];
     end else begin
       bus_rdata = 32'd0;
     end
@@ -648,10 +835,11 @@ module tt_um_raghuavy_polyglot #(
   // ---------------------------------------------------------------------------
   // Outputs
   // ---------------------------------------------------------------------------
-  assign uo_out  = {host_miso, gpio_out[14:8]};
-  assign uio_out = gpio_out[7:0];
+  assign uo_out  = {host_miso, pad_out[14:8]};
+  assign uio_out = pad_out[7:0];
   assign uio_oe  = gpio_oe[7:0];
 
-  wire _unused = &{ena, bus_rd, sm_restart, clkdiv_restart, htx_full, chain_pop, sm_pw_ack, 1'b0};
+  wire _unused = &{ena, bus_rd, sm_restart, clkdiv_restart, htx_full, chain_pop, sm_pw_ack,
+                   FEATURES, bs_grant[3], 1'b0};
 
 endmodule

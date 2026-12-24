@@ -11,6 +11,15 @@
  * Version 2 adds the wire automaton, traps, program writes and seeded
  * chaos, specified in docs/extensions.md.
  *
+ * Version 3 options (docs/v3.md), each off unless its parameter is 1, and
+ * then gone from the netlist:
+ *   F_CDR    clock recovery: a phase tracker that strobes at mid bit and
+ *            restarts on every edge of one pin; `wait 1 cdr` waits for it
+ *   F_CRCSW  a second CRC configuration; `set crc, v` switches between them
+ *   F_IDLE   an OUT PINS that stalls for data drives the idle level at once
+ *   (the frame buffer option only adds `set buf, v`, decoded here and acted
+ *   on at the top level)
+ *
  * All outputs that cause side effects elsewhere (pin writes, FIFO push/pop,
  * IRQ set/clear) are combinational and only asserted in a cycle where an
  * instruction executes. The top level commits them on the next clock edge.
@@ -19,7 +28,10 @@
 `default_nettype none
 
 module pg_sm #(
-    parameter [1:0] SM_ID = 2'd0
+    parameter [1:0] SM_ID = 2'd0,
+    parameter integer F_CDR   = 0,
+    parameter integer F_CRCSW = 0,
+    parameter integer F_IDLE  = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -137,7 +149,28 @@ module pg_sm #(
     input  wire        flip_rx,
     input  wire        host_rng_wr,
     input  wire [31:0] host_rng_wdata,
-    output reg  [31:0] rng
+    output reg  [31:0] rng,
+
+    // v3: clock recovery
+    input  wire        cdr_en,
+    input  wire [4:0]  cdr_pin,
+    input  wire [23:0] cdr_period,   // system clocks per bit, 16.8 fixed point
+    output wire        cdr_rdy,
+    // v3: second CRC configuration
+    input  wire [31:0] crc1_poly,
+    input  wire        crc1_en,
+    input  wire        crc1_src,
+    input  wire        crc1_dir,
+    input  wire [4:0]  crc1_width_m1,
+    input  wire        host_bank_wr,
+    input  wire        host_bank,
+    output wire        crc_bank,
+    // v3: idle level
+    input  wire        idle_en,
+    input  wire        idle_val,
+    // v3: frame buffer command (`set buf, v`), acted on by the top level
+    output wire        buf_cmd,
+    output wire [1:0]  buf_arg
 );
 
   // ---------------------------------------------------------------------------
@@ -181,6 +214,18 @@ module pg_sm #(
       sat32 = (v > 7'd32) ? 6'd32 : v[5:0];
     end
   endfunction
+
+  // ---------------------------------------------------------------------------
+  // CRC configuration in use (v3: one of two banks)
+  // ---------------------------------------------------------------------------
+  reg         crc_bank_r;
+  assign crc_bank = crc_bank_r;
+  wire        bank1      = (F_CRCSW != 0) && crc_bank_r;
+  wire        e_crc_en   = bank1 ? crc1_en       : crc_en;
+  wire        e_crc_src  = bank1 ? crc1_src      : crc_src;
+  wire        e_crc_dir  = bank1 ? crc1_dir      : crc_dir;
+  wire [4:0]  e_crc_wm1  = bank1 ? crc1_width_m1 : crc_width_m1;
+  wire [31:0] e_crc_poly = bank1 ? crc1_poly     : crc_poly;
 
   // ---------------------------------------------------------------------------
   // State
@@ -317,6 +362,7 @@ module pg_sm #(
   reg [15:0] c_pw_data;
   reg        rng_use_c;            // the instruction uses the generator if it commits
   reg        txa, in_bit, bit_eff;
+  reg        c_cdr_take, c_idle, set_crc, set_buf;
 
   // temporaries
   reg [31:0] src_v, shifted, dout, src_osr;
@@ -339,6 +385,7 @@ module pg_sm #(
     wa_step = 1'b0; wa_e = 8'd0; set_wa = 1'b0; set_trap = 1'b0;
     c_pw = 1'b0; c_pw_data = 16'd0; rng_use_c = 1'b0;
     txa = 1'b0; in_bit = 1'b0; bit_eff = 1'b0;
+    c_cdr_take = 1'b0; c_idle = 1'b0; set_crc = 1'b0; set_buf = 1'b0;
     src_v = 32'd0; shifted = 32'd0; dout = 32'd0; src_osr = osr;
     src_cnt = osr_cnt; cnt_sum = 7'd0; cond = 1'b0;
 
@@ -365,9 +412,12 @@ module pg_sm #(
           2'd0: cond = pins_in[arg[4:0]];
           2'd1: cond = pins_in[in_base + arg[4:0]];
           2'd2: cond = irq_flags[irq_idx];
-          default: cond = arg[7];
+          // source 3: `wait 1 cdr` waits for the clock recovery strobe (v3);
+          // otherwise it completes at once for either polarity
+          default: cond = arg[7] ? (((F_CDR != 0) && cdr_en) ? cdr_rdy : 1'b1) : 1'b0;
         endcase
         stall = (cond != arg[7]);
+        c_cdr_take = (arg[6:5] == 2'd3) && arg[7];
         if (arg[6:5] == 2'd2 && arg[7] && !stall)
           c_irq_clr[irq_idx] = 1'b1;
       end
@@ -468,6 +518,9 @@ module pg_sm #(
           crc_bit       = dout[0];
         end
         crc_bit_is_in = 1'b0;
+        // v3 idle level: OUT PINS stalled for data drives the idle level
+        if ((F_IDLE != 0) && idle_en && stall && (arg[7:5] == 3'd0))
+          c_idle = 1'b1;
         // chaos: flip a driven bit (after the automaton, the CRC sees the data)
         if (flip_tx && (nbits == 6'd1) && (arg[7:5] == 3'd0 || arg[7:5] == 3'd4)) begin
           dout[0]   = dout[0] ^ flip_bit;
@@ -588,8 +641,10 @@ module pg_sm #(
           3'd1: n_x = {27'd0, arg[4:0]};
           3'd2: n_y = {27'd0, arg[4:0]};
           3'd4: begin pw_en = 1'b1; pw_dir = 1'b1; end
+          3'd3: set_buf = 1'b1;     // v3 frame buffer command
           3'd5: set_wa = 1'b1;
           3'd6: set_trap = 1'b1;
+          3'd7: set_crc = (F_CRCSW != 0);
           default: ;
         endcase
       end
@@ -614,9 +669,10 @@ module pg_sm #(
   wire [31:0] pw_mask     = rotl32(pw_lmask, pw_base);
   wire [31:0] pw_val      = rotl32(pw_data & pw_lmask, pw_base);
   wire        pw_go       = commit && pw_en;
-  wire [31:0] c_out_val   = pw_val;
+  wire        idle_go     = run && stall && c_idle;
+  wire [31:0] c_out_val   = idle_go ? (idle_val ? pw_mask : 32'd0) : pw_val;
   wire [31:0] c_dir_val   = pw_val;
-  wire [31:0] ex_out_mask = (pw_go && !pw_dir) ? pw_mask : 32'd0;
+  wire [31:0] ex_out_mask = ((pw_go && !pw_dir) || idle_go) ? pw_mask : 32'd0;
   wire [31:0] ex_dir_mask = (pw_go &&  pw_dir) ? pw_mask : 32'd0;
   wire        ss_to_out   = apply_ss && !side_pindir;
   wire        ss_to_dir   = apply_ss && side_pindir;
@@ -636,24 +692,92 @@ module pg_sm #(
   // ---------------------------------------------------------------------------
   // CRC unit
   // ---------------------------------------------------------------------------
-  wire [31:0] crc_wmask = 32'hFFFF_FFFF >> (5'd31 - crc_width_m1);
-  wire [31:0] crc_top_v = crc_val >> crc_width_m1;
+  wire [31:0] crc_wmask = 32'hFFFF_FFFF >> (5'd31 - e_crc_wm1);
+  wire [31:0] crc_top_v = crc_val >> e_crc_wm1;
   wire        crc_fb_r  = crc_val[0] ^ crc_bit;
   wire        crc_fb_l  = crc_top_v[0] ^ crc_bit;
-  wire [31:0] crc_next_r = (crc_val >> 1) ^ (crc_fb_r ? crc_poly : 32'd0);
-  wire [31:0] crc_next_l = ((crc_val << 1) ^ (crc_fb_l ? crc_poly : 32'd0)) & crc_wmask;
-  wire        crc_update = commit && crc_en && crc_bit_valid && (crc_bit_is_in == crc_src);
+  wire [31:0] crc_next_r = (crc_val >> 1) ^ (crc_fb_r ? e_crc_poly : 32'd0);
+  wire [31:0] crc_next_l = ((crc_val << 1) ^ (crc_fb_l ? e_crc_poly : 32'd0)) & crc_wmask;
+  wire        crc_update = commit && e_crc_en && crc_bit_valid && (crc_bit_is_in == e_crc_src);
+
+  // v3: `set crc, v` selects bank v[0]; v[2:1] = 1 clears the CRC register,
+  // 2 sets it to all ones over the new bank's width
+  wire        crc_set   = commit && set_crc;
+  wire [4:0]  crc_nw    = arg[0] ? crc1_width_m1 : crc_width_m1;
+  wire        crc_pre   = crc_set && (arg[2:1] == 2'd1 || arg[2:1] == 2'd2);
+  wire [31:0] crc_pre_v = (arg[2:1] == 2'd2) ? (32'hFFFF_FFFF >> (5'd31 - crc_nw)) : 32'd0;
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n)
       crc_val <= 32'd0;
     else if (commit && crc_wr_sm)
       crc_val <= crc_wdata_sm;
+    else if (crc_pre)
+      crc_val <= crc_pre_v;
     else if (host_crc_wr)
       crc_val <= host_crc_wdata;
     else if (crc_update)
-      crc_val <= crc_dir ? crc_next_r : crc_next_l;
+      crc_val <= e_crc_dir ? crc_next_r : crc_next_l;
   end
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n)
+      crc_bank_r <= 1'b0;
+    else if (F_CRCSW == 0)
+      crc_bank_r <= 1'b0;
+    else if (host_bank_wr)
+      crc_bank_r <= host_bank;
+    else if (crc_set)
+      crc_bank_r <= arg[0];
+  end
+
+  // ---------------------------------------------------------------------------
+  // v3 clock recovery: the phase counts system clocks (8 fraction bits) and
+  // wraps every CDR_PERIOD; every edge of the CDR pin restarts it at 2.5
+  // clocks (the pad synchronizer delay). The strobe at half a period marks
+  // mid bit; `wait 1 cdr` waits for it and takes it.
+  // ---------------------------------------------------------------------------
+  wire cdr_take = commit && c_cdr_take;
+  generate
+    if (F_CDR != 0) begin : g_cdr
+      reg [23:0] phase;
+      reg        last, rdy;
+      wire        pin_v  = pins_in[cdr_pin];
+      wire        edge_v = (pin_v != last);
+      wire [24:0] ph_n   = {1'b0, phase} + 25'd256;
+      wire [23:0] half   = {1'b0, cdr_period[23:1]};
+      wire        strobe = !edge_v && (phase < half) && (ph_n >= {1'b0, half});
+      always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+          phase <= 24'd0;
+          last  <= 1'b0;
+          rdy   <= 1'b0;
+        end else if (!cdr_en) begin
+          phase <= 24'd0;
+          last  <= pin_v;
+          rdy   <= 1'b0;
+        end else begin
+          last <= pin_v;
+          if (edge_v)
+            phase <= 24'h000280;
+          else if (ph_n >= {1'b0, cdr_period})
+            phase <= ph_n[23:0] - cdr_period;
+          else
+            phase <= ph_n[23:0];
+          if (strobe)
+            rdy <= 1'b1;
+          else if (cdr_take)
+            rdy <= 1'b0;
+        end
+      end
+      assign cdr_rdy = rdy;
+    end else begin : g_no_cdr
+      assign cdr_rdy = 1'b0;
+    end
+  endgenerate
+
+  assign buf_cmd = commit && set_buf;
+  assign buf_arg = arg[1:0];
 
   // ---------------------------------------------------------------------------
   // Sequential state update
@@ -811,6 +935,8 @@ module pg_sm #(
       rng <= xs3;
   end
 
-  wire _unused_sm = &{1'b0, ss_en_shift[4:1], crc_top_v[31:1], wa_eg[5:4]};
+  wire _unused_sm = &{1'b0, ss_en_shift[4:1], crc_top_v[31:1], wa_eg[5:4], cdr_take,
+                      cdr_pin, cdr_period, crc1_poly, crc1_en, crc1_src, crc1_dir,
+                      crc1_width_m1, host_bank_wr, host_bank, idle_en, idle_val};
 
 endmodule
