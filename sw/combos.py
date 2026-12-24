@@ -3,7 +3,7 @@
 """
 Design space of the v3 options: one branch per FEATURES value.
 
-    python3 sw/combos.py make [base]    create v3/c00 .. v3/c31 from base (default v3)
+    python3 sw/combos.py make [base]    create combo/c00 .. combo/c31 from base (default v3)
     python3 sw/combos.py names          list them
 
 Each branch sets the FEATURES default in src/project.v, uses
@@ -26,7 +26,7 @@ def label(n):
 
 
 def branch(n):
-    return "v3/c%02d" % n
+    return "combo/c%02d" % n
 
 
 def git(*args, cwd):
