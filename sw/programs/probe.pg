@@ -1,0 +1,312 @@
+; Copyright (c) 2026 Avyukt Raghuvanshi
+; SPDX-License-Identifier: Apache-2.0
+;
+; Probe study (docs/probe.md): the judges' named protocols on the frozen RTL.
+
+; ----------------------------------------------------------------------------
+; JTAG host. Each TCK cycle takes two bits from the TX FIFO, TDI then TMS,
+; and returns one TDO bit. TDI and TMS change while TCK is low; TDO is
+; sampled on the rising edge.
+;   OUT base = TDI, TDI + 1 = TMS, out count 2. Side-set base = TCK.
+;   IN base = TDO. OUT shift right, autopull at 32 (16 TCK cycles a word).
+;   IN shift right, autopush at 16: each RX word holds 16 TDO bits in
+;   [31:16], the first one in bit 16. 12 ticks per TCK cycle.
+.program jtag
+.side_set 1
+.wrap_target
+    out pins, 2      side 0 [5]
+    in pins, 1       side 1 [5]
+.wrap
+
+; ----------------------------------------------------------------------------
+; Low-speed USB packet transmitter (host or device). SM0 drives D- through
+; the wire automaton (usb_tx table: stuff a 0 after six 1s, then NRZI; the
+; table's idle level 1 is J on D-). D+ is made by SM1 running usb_mirror.
+; 10 SM ticks per bit (15 MHz ticks at 25 MHz: 1.49883 Mbit/s, -0.08%).
+;   OUT and SET base = D-, side-set base = SE0 control (a link line).
+;   OUT shift right, autopull at 16: payload words carry 16 bits each.
+;   JMP_PIN = own FLAG (the table sets FLAG on data bits, clears on stuff).
+;   CRC unit: CRC-16 (width 16, LSB first, poly 0xA001), source OUT.
+;   Table: stuff(6) | nrzi with FLAG set on data bits and cleared on stuff
+;   bits. TX FIFO joined (8 words), so a whole DATA packet fits.
+;   TX FIFO per packet:
+;     word 0: [15:0] SYNC..payload bit count - 2, [31:16] nonzero = append CRC16
+;     word 1: CRC preset (16 bits). The CRC unit runs from the first SYNC bit,
+;             so the host passes the preset that leaves 0xFFFF after SYNC
+;             and PID (a constant per PID, found by running the CRC backwards).
+;     then SYNC, PID and payload, 16 bits a word, LSB first.
+; Every line bit takes exactly 10 ticks, stuff bits included; the comments
+; count ticks from the previous OUT.
+.program usb_tx
+.side_set 1 opt
+public start:
+    pull block
+    out x, 16
+    mov y, osr
+    pull block
+    mov crc, osr
+    out null, 16             ; OSR empty: the first data bit autopulls
+    set wa, 0                ; idle J, stuffing count 0
+aout:
+    out pins, 1      [6]     ; 0-6
+    jmp pin ad               ; 7
+    jmp aout         [1]     ; 8-9   a stuff bit went out
+ad:
+    jmp x-- aout     [1]     ; 8-9
+alast:
+    out pins, 1      [4]     ; 0-4   the last SYNC..payload bit
+    jmp pin adone            ; 5
+    jmp alast        [3]     ; 6-9   stuff bit: send the data bit again
+adone:
+    jmp !y tok               ; 6     no CRC16: end the packet
+    mov osr, ~crc            ; 7
+    set x, 14        [1]     ; 8-9
+bout:
+    out pins, 1      [6]
+    jmp pin bd
+    jmp bout         [1]
+bd:
+    jmp x-- bout     [1]
+blast:
+    out pins, 1      [4]
+    jmp pin tok      [1]     ; 5-6
+    jmp blast        [2]     ; 7-9
+tok:
+    jmp !osre stuff  [2]     ; 7-9   OSR is empty, so !osre means a stuff bit is owed
+eop:
+    set pins, 0 side 1 [7]   ; SE0 for 21 ticks (1.32 to 1.40 us with the D+ lag)
+    nop              [7]
+    nop              [4]
+    set pins, 1 side 0 [7]   ; J
+    jmp start        [7]     ; at least 2 bit times of J before the next SYNC
+stuff:
+    out pins, 1      [7]     ; the owed stuff bit, no data consumed
+    jmp eop          [1]
+
+; D+ for usb_tx: SM1 copies its FLAG to D+ every clock. Its automaton runs in
+; WATCH mode with pin A = D- and pin B = the SE0 control line, and a one state
+; table that makes FLAG = not D- and not SE0. OUT base = D+, IN base = SM1's
+; FLAG (G22). D+ follows D- two clocks (80 ns) later.
+.program usb_mirror
+.wrap_target
+    mov pins, pins
+.wrap
+
+; ----------------------------------------------------------------------------
+; Low-speed USB device receiver with handshake. D+ and D- on uio pins (G0,
+; G1). SM0 decodes D- through the wire automaton (usb_rx table: NRZI decode,
+; drop the stuff bit after six 1s), SM1 runs usb_park with its automaton in
+; WATCH mode as an SE0 detector (pin A = D+, pin B = D-, FLAG = both low),
+; and SM0 checks that FLAG at every sample point to find the end of packet.
+; The CRC unit (CRC-16, LSB first, source IN) restarts after SYNC and PID, so
+; a good data packet leaves the residue 0xB001, kept in Y. After a good data
+; packet SM0 drives ACK (constant line states, one TX FIFO word per ACK).
+;   IN base = D-, JMP_PIN = SM1's FLAG (G22), SET and OUT base = D+, counts 2.
+;   IN shift right, autopush at 32. No autopull. 10 ticks per bit.
+;   Receive buffer: the packet's bits, 32 a word (token 1 word, DATA0 with 8
+;   bytes 3 words). The sample point is fixed from the first SYNC edge: there
+;   is no clock recovery, which P1d measures.
+.program usb_dev
+public start:
+    set pindirs, 0           ; listen
+    mov osr, ~null
+    out null, 16             ; OSR = 0x0000FFFF, the CRC preset
+    mov isr, null
+    set x, 15                ; SYNC and PID: 16 bits, never stuffed
+    set wa, 0                ; NRZI level J, destuff count 0
+    wait 0 pin 0             ; D- falls: SYNC
+    nop              [1]     ; to the middle of the bit
+b1:
+    jmp pin eop              ; SE0 at this sample point
+    in pins, 1       [7]
+    jmp x-- b1
+    mov crc, osr             ; CRC over the data field only
+.wrap_target
+b2:
+    jmp pin eop
+    in pins, 1       [8]
+.wrap
+eop:
+    mov x, crc
+    jmp x!=y start           ; token, handshake or bad CRC: no answer
+    pull block               ; ACK line states, D+ and D- pairs
+    wait 1 pin 0             ; the J that ends the host's EOP
+    set pins, 2              ; J ready on the outputs
+    set pindirs, 3   [31]    ; drive J: turnaround about 3.5 bit times
+ack:
+    out pins, 2      [8]
+    jmp !osre ack
+    set pins, 0      [9]     ; SE0
+    nop              [9]
+    set pins, 2      [9]     ; J
+    jmp start
+
+.program usb_park
+    wait 1 irq 7
+
+; ----------------------------------------------------------------------------
+; 10BASE-T transmitter, chip clocked at exactly 20 MHz. SM0 sends one half
+; bit per clock with a one instruction loop through the wire automaton
+; (manchester table, IEEE 802.3 polarity) on TD+. When the frame runs out,
+; the OUT stalls and a stall timeout trap ends the frame with TP_IDL, then
+; sends normal link pulses. TD- is not driven: both state machines are busy.
+;   OUT and SET base = TD+. OUT shift right, autopull at 32. Div 1.
+;   TRAP_CTRL: TIMEOUT_VEC = end, TIMEOUT = 1. Y = link pulse spacing / 32.
+;   TX FIFO: preamble and SFD (2 words) from the host, then the frame
+;   chained from SM1's RX FIFO, FCS last. IRQ 0 from the host starts it.
+.program eth_tx
+public start:
+    set pins, 0
+    pull block               ; first word into the OSR
+    wait 1 irq 0             ; the host lets go once the frame is buffered
+    set trap, 1              ; a stall from here on ends the frame
+.wrap_target
+    out pins, 1              ; one half bit per clock
+.wrap
+public end:
+    set pins, 1      [5]     ; TP_IDL: high for 300 ns
+    set pins, 0              ; idle
+nlp:
+    mov x, y
+gap:
+    jmp x-- gap      [31]    ; 32 clocks per count
+    set pins, 1      [1]     ; normal link pulse, 100 ns
+    set pins, 0
+    jmp nlp
+
+; SM1 feeds the frame to SM0 through FIFO chaining and computes the FCS on
+; the way: each word is copied to the ISR and shifted out of the OSR one bit
+; at a time so the CRC unit (CRC-32, LSB first, poly 0xEDB88320, source OUT)
+; sees it. OUT shift right, no autopull or autopush.
+;   TX FIFO: frame word count - 1, then the frame words (destination MAC to
+;   the end of the payload), LSB first. RX FIFO (chained to SM0): the same
+;   words, then the FCS.
+.program eth_fcs
+    pull block
+    out x, 32
+    mov crc, ~null           ; CRC-32 starts at all ones
+word:
+    pull block
+    mov isr, osr
+bitloop:
+    out null, 1
+    jmp !osre bitloop
+    push block
+    jmp x-- word
+    mov isr, ~crc
+    push block               ; the FCS
+idle:
+    jmp idle
+
+; ----------------------------------------------------------------------------
+; P4: CAN node with arbitration, 500 kbit/s at 25 MHz (CLKDIV 3 + 32/256,
+; 16 ticks a bit). Bus = one open drain line: TXD on G8, the bus is read on
+; G16. G9 = TXING, so the receiver SM knows not to acknowledge our own frame.
+;
+; Transmitter (SM0). Wire automaton in TX mode with the can_arb table: CAN
+; stuffing, plus an arbitration monitor on PIN_B = bus. At every bit edge it
+; checks the bit that just ended: if we sent recessive and the bus is
+; dominant, it outputs recessive and raises ALARM, which traps to `lost`.
+; Bus idle is a TIMEOUT trap: `wait 0 pin 0` stalls while the bus is
+; recessive, and 176 stalled ticks (11 bits) trap to `sof`.
+;   OUT shift left, no autopull. SET base G8, count 2 (TXD, TXING).
+;   IN base G16. JMP_PIN = own FLAG. TRAP: ALARM -> lost, TIMEOUT 176 -> sof.
+;   TX FIFO, one word per frame: [31:27] bits - 1 from SOF to the end of the
+;   data field, [26:0] those bits MSB first (so frames of 0 or 1 data byte).
+;   The word stays in Y, so a lost frame is sent again with no host help.
+;   RX FIFO: one word per frame sent, the ACK slot as read (0 = acknowledged).
+.program can_node_tx
+.wrap_target
+public start:
+    set trap, 0              ; no timeout while waiting for the host
+    pull block
+    mov y, osr               ; kept for retries
+public lost:                 ; ALARM_VEC: lost arbitration
+    set pins, 1              ; release the bus, TXING = 0
+idle:
+    set trap, 3              ; arm, drop stale alarms
+wait_dom:
+    wait 0 pin 0             ; 11 recessive bits of stalling -> TIMEOUT -> sof
+    wait 1 pin 0             ; another node's frame: wait for a recessive bit
+    jmp wait_dom
+public sof:                  ; TIMEOUT_VEC
+    set trap, 3              ; re-arm for the arbitration ALARM
+    set pins, 3              ; TXING = 1, TXD recessive
+    mov osr, y
+    out x, 5
+    mov crc, null
+    set wa, 0
+bits:                        ; 16 ticks per line bit
+    jmp !x lastbit
+    out pins, 1      [12]
+    jmp pin data             ; FLAG = 1: a data bit went out (0: a stuff bit)
+    jmp bits
+data:
+    jmp x-- bits
+lastbit:
+    out pins, 1      [11]
+    jmp pin crcload
+    jmp lastbit      [2]
+crcload:
+    mov osr, crc             ; CRC-15 of the frame bits
+    out null, 17     [1]
+crcbits:
+    out pins, 1      [13]
+    jmp !osre crcbits [1]    ; CRC bits left, or a stuff bit still owed
+    set pins, 3      [22]    ; CRC delimiter, then to the middle of the ACK slot
+    in pins, 1               ; the ACK slot as the bus shows it
+    push noblock
+    set pins, 1              ; TXING = 0
+.wrap
+
+; Receiver (SM1): can_rx of v2.pg plus the ACK. After the last CRC bit it
+; keeps the CRC register in Y, reads TXING, samples the next bits until the
+; automaton passes the CRC delimiter (a stuff bit may come first), then drives
+; the ACK slot dominant if the CRC is good and the frame is not our own.
+;   IN shift left, autopush at 32. OUT shift right. IN base G16. SET base G8,
+;   count 1. JMP_PIN = own FLAG. TRAP: ALARM (stuff error) -> stuff_error.
+;   TX FIFO: number of data plus CRC bits minus 1, per frame.
+;   RX FIFO: the frame bits then the CRC delimiter (32 per word, then the
+;   rest), then the CRC register (0 = good), or 0xFFFFFFFF after a stuff error.
+.program can_node_rx
+.wrap_target
+    pull block
+    out x, 32
+    mov crc, null
+    set wa, 0
+    set trap, 3              ; stuff errors trap
+    wait 0 pin 0             ; SOF
+    nop              [6]     ; to the middle of the bit
+bit:
+    in pins, 1       [13]
+    jmp pin count            ; FLAG = 1: that was a data bit
+    jmp bit
+count:
+    jmp x-- bit
+    mov y, crc               ; 0 = good
+    mov osr, pins            ; pins from G16 up: G9 (TXING) is bit 25
+    out null, 25
+    out x, 1
+tail:                        ; a stuff bit, then the CRC delimiter
+    in pins, 1
+    jmp pin delim
+    jmp tail         [13]
+delim:
+    jmp x-- done             ; our own frame: no ACK
+    jmp !y ack
+    jmp done
+ack:
+    set pins, 0      [14]    ; ACK slot dominant
+    set pins, 1
+done:
+    set trap, 0
+    push
+    mov isr, y
+    push
+.wrap
+public stuff_error:
+    push
+    mov isr, ~null
+    push
+    set trap, 0
+    jmp 0

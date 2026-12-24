@@ -1,0 +1,142 @@
+; Polyglot v3 option programs (docs/v3.md), used by test/test_v3_proto.py.
+
+; ----------------------------------------------------------------------------
+; Low-speed USB device receiver with handshake, on clock recovery (CDR). The
+; probe's usb_dev sampled at a fixed phase from the first SYNC edge; here it
+; samples on the CDR strobe, which restarts on every edge of D-. The
+; handshake keeps the probe's fixed timing (10 ticks a bit): the strobes would
+; follow the chip's own edges while it drives. SM1 runs usb_park with its
+; automaton in WATCH mode as an SE0 detector (FLAG = both low).
+;   CDR pin = D- (G1), period = system clocks per bit. CLKDIV = 10 ticks a bit.
+;   IN base = D-, JMP_PIN = SM1's FLAG (G22), SET and OUT base = D+, counts 2.
+;   IN shift right, autopush at 32. Y = CRC-16 residue 0xB001.
+.program usb_dev_cdr
+public start:
+    set pindirs, 0           ; listen
+    mov osr, ~null
+    out null, 16             ; OSR = 0x0000FFFF, the CRC preset
+    mov isr, null
+    set x, 15                ; SYNC and PID: 16 bits, never stuffed
+    set wa, 0                ; NRZI level J, destuff count 0
+    wait 1 pin 0             ; J: the EOP of the last packet is over
+    wait 0 pin 0             ; D- falls: SYNC
+    wait 0 cdr               ; drop a strobe left from the idle line
+b1:
+    wait 1 cdr
+    jmp pin eop              ; SE0 at this sample point
+    in pins, 1
+    jmp x-- b1
+    mov crc, osr             ; CRC over the data field only
+.wrap_target
+b2:
+    wait 1 cdr
+    jmp pin eop
+    in pins, 1
+.wrap
+eop:
+    mov x, crc
+    jmp x!=y start           ; token, handshake or bad CRC: no answer
+    pull block               ; ACK line states, D+ and D- pairs
+    wait 1 pin 0             ; the J that ends the host's EOP
+    set pins, 2              ; J ready on the outputs
+    set pindirs, 3   [31]    ; drive J: turnaround about 3.5 bit times
+ack:
+    out pins, 2      [8]
+    jmp !osre ack
+    set pins, 0      [9]     ; SE0
+    nop              [9]
+    set pins, 2      [9]     ; J
+    jmp start
+
+; ----------------------------------------------------------------------------
+; CAN receiver on clock recovery: can_rx of v2.pg with the sample point from
+; the CDR strobe instead of a fixed delay from SOF.
+;   CDR pin = the bus (G16), period 50 clocks (500 kbit/s at 25 MHz). CLKDIV 1.
+;   IN shift left, autopush at 32. IN base = the bus. JMP_PIN = own FLAG.
+;   TRAP: ALARM (stuff error) -> stuff_error.
+;   TX FIFO: number of data plus CRC bits minus 1. RX FIFO: the bits, 32 a
+;   word, the rest, then the CRC register (0 = good), or 0xFFFFFFFF.
+.program can_rx_cdr
+.wrap_target
+    pull block
+    out x, 32
+    mov crc, null
+    set wa, 0
+    set trap, 3              ; stuff errors trap
+    wait 0 pin 0             ; SOF
+    wait 0 cdr
+bit:
+    wait 1 cdr
+    in pins, 1
+    jmp pin count            ; FLAG = 1: that was a data bit
+    jmp bit
+count:
+    jmp x-- bit
+    set trap, 0
+    push
+    mov isr, crc
+    push
+.wrap
+public stuff_error:
+    push
+    mov isr, ~null
+    push
+    set trap, 0
+    jmp 0
+
+; ----------------------------------------------------------------------------
+; CAN transmitter with frames of any length, sent from the frame buffer
+; (FBUF). The probe's can_node_tx kept the frame in Y, so it could only send
+; (and resend) frames of up to 1 data byte. Here the buffer streams the frame
+; into the TX FIFO, and after a lost arbitration `set buf, 1` replays it.
+; Arbitration, bus idle and the ACK slot as in can_node_tx (probe.pg).
+;   OUT shift left, autopull at 32. SET base G8, count 2 (TXD, TXING).
+;   IN base G16. JMP_PIN = own FLAG. TRAP: ALARM -> lost, TIMEOUT 176 -> sof.
+;   Buffer stream (BUF_TX): word 0 = bits - 1 from SOF to the end of the data
+;   field, then those bits MSB first, 32 a word.
+;   RX FIFO: one word per frame sent, the ACK slot as read (0 = acknowledged).
+.program can_tx_buf
+.wrap_target
+public start:
+    set trap, 0              ; no timeout while waiting for a frame
+    pull block               ; word 0: the bit count
+    mov y, osr
+public lost:                 ; ALARM_VEC (and the start of every frame)
+    set pins, 1              ; release the bus, TXING = 0
+    set buf, 1               ; replay the frame from the buffer
+    pull block               ; word 0 again
+    out null, 32             ; the next OUT pulls the frame's first word
+idle:
+    set trap, 3
+wait_dom:
+    wait 0 pin 0             ; 11 recessive bits of stalling -> TIMEOUT -> sof
+    wait 1 pin 0
+    jmp wait_dom
+public sof:                  ; TIMEOUT_VEC
+    set trap, 3
+    set pins, 3              ; TXING = 1, TXD recessive
+    mov x, y
+    mov crc, null
+    set wa, 0
+bits:
+    jmp !x lastbit
+    out pins, 1      [12]
+    jmp pin data
+    jmp bits
+data:
+    jmp x-- bits
+lastbit:
+    out pins, 1      [11]
+    jmp pin crcload
+    jmp lastbit      [2]
+crcload:
+    mov osr, crc
+    out null, 17     [1]
+crcbits:
+    out pins, 1      [13]
+    jmp !osre crcbits [1]
+    set pins, 3      [22]    ; CRC delimiter, then the middle of the ACK slot
+    in pins, 1
+    push noblock
+    set pins, 1              ; TXING = 0
+.wrap
