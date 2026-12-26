@@ -21,7 +21,7 @@
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 40ns == 25MHz. Slow corner (1.08V/125C) fmax was 35.5MHz with a 20ns target and 30.6MHz with a 30ns target; typical corner was 49 to 57MHz.",
   "//": "The resizer stops at the target and detailed routing then costs about 3ns, so 40ns plus the setup margins below leaves worst corner slack.",
-  "CLOCK_PERIOD": 40,
+  "CLOCK_PERIOD": 50,
 
   "//": "Setup slack margins (ns) so placement and global route repair aim below the clock period.",
   "PL_RESIZER_SETUP_SLACK_MARGIN": 4.0,
