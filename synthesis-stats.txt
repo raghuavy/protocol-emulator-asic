@@ -1,0 +1,46 @@
+158. Printing statistics.
+
+=== tt_um_raghuavy_polyglot ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+    28366        - wires
+    28401        - wire bits
+     3922        - public wires
+     3957        - public wire bits
+        8        - ports
+       43        - port bits
+    28382 4.48E+05 cells
+      515 6.54E+03   sg13cmos5l_a21o_1
+     3537 3.21E+04   sg13cmos5l_a21oi_1
+      718 1.04E+04   sg13cmos5l_a221oi_1
+     1597 1.73E+04   sg13cmos5l_a22oi_1
+      546 4.95E+03   sg13cmos5l_and2_1
+       76  965.261   sg13cmos5l_and3_1
+       20  290.304   sg13cmos5l_and4_1
+       18  130.637   sg13cmos5l_buf_1
+     3892 1.91E+05   sg13cmos5l_dfrbpq_1
+      860 4.68E+03   sg13cmos5l_inv_1
+     1219 2.21E+04   sg13cmos5l_mux2_1
+      928 3.54E+04   sg13cmos5l_mux4_1
+     4099 2.97E+04   sg13cmos5l_nand2_1
+      367 3.33E+03   sg13cmos5l_nand2b_1
+      849  7.7E+03   sg13cmos5l_nand3_1
+       57  723.946   sg13cmos5l_nand3b_1
+      202  2.2E+03   sg13cmos5l_nand4_1
+     2643 1.92E+04   sg13cmos5l_nor2_1
+      317 2.88E+03   sg13cmos5l_nor2b_1
+      413 3.75E+03   sg13cmos5l_nor3_1
+      103 1.12E+03   sg13cmos5l_nor4_1
+     4069 3.69E+04   sg13cmos5l_o21ai_1
+      203 1.84E+03   sg13cmos5l_or2_1
+       51  647.741   sg13cmos5l_or3_1
+        8  116.122   sg13cmos5l_or4_1
+      512 3.72E+03   sg13cmos5l_tiehi
+      382 5.54E+03   sg13cmos5l_xnor2_1
+      181 2.63E+03   sg13cmos5l_xor2_1
+
+   Chip area for module '\tt_um_raghuavy_polyglot': 447573.886200
+     of which used for sequential elements: 190664.409600 (42.60%)
+
