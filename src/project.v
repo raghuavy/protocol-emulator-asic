@@ -166,7 +166,8 @@ module tt_um_raghuavy_polyglot #(
   reg         fb_pw_valid;
   wire        fb_host  = (F_FBUF != 0) && is_glob && (bus_addr[3:0] == 4'hF);
   wire        fb_land  = fb_pw_valid && (fb_pw_addr == fb_head);
-  wire [31:0] fb_hword = fb_land ? fb_pw_data : fbuf[31:0];   // the word now at slot 0
+  wire [31:0] fb_hword = (F_FBUF == 0) ? 32'd0 :              // the word now at slot 0
+                         fb_land ? fb_pw_data : fbuf[31:0];
 
   wire [7:0]  sm_irq_set [0:3];
   wire [7:0]  sm_irq_clr [0:3];
