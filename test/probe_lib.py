@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pg_tb import bit, load_programs, start  # noqa: E402
 import polyglot as pgl                              # noqa: E402
 
-CLK_NS = 40                       # the signed-off 25 MHz (docs/probe.md rule 5)
+CLK_NS = int(os.environ.get("PG_CLK_NS", "40"))   # the signed-off 25 MHz (docs/probe.md rule 5); PG_CLK_NS=50 for 20 MHz
 F_SYS = 1e9 / CLK_NS
 PR = load_programs("probe.pg")
 
@@ -174,7 +174,8 @@ async def test_jtag_two_tap_chain(dut):
 
 # ================================================================ USB (LS)
 LS_NS = 1e9 / 1.5e6
-USB_DIV = (1 << 16) | (171 << 8)                       # 1 + 171/256: 10 ticks a bit at 25 MHz
+_q = LS_NS / CLK_NS / 10                                # 10 ticks a bit (1 + 171/256 clocks a tick at 25 MHz)
+USB_DIV = (int(_q) << 16) | (round((_q - int(_q)) * 256) << 8)
 
 
 def crc5_usb(bits):
@@ -678,8 +679,8 @@ async def test_10base_t_tx(dut):
 # ======================================================================== CAN
 import pgfst                                                # noqa: E402
 
-CAN_BIT = 50                                   # clocks a bit: 500 kbit/s at 25 MHz
-CAN_DIV = (3 << 16) | (32 << 8)                # 3 + 32/256 clocks a tick, 16 ticks a bit
+CAN_BIT = round(50 * 40 / CLK_NS)              # clocks a bit: 500 kbit/s (50 at 25 MHz)
+CAN_DIV = ((CAN_BIT // 16) << 16) | (round((CAN_BIT / 16 - CAN_BIT // 16) * 256) << 8)   # 16 ticks a bit
 TXD_G, TXING_G, BUS_G = 8, 9, 16
 
 
