@@ -19,7 +19,8 @@
  *   [1] CPIN   complemented output pins (pin k = pin k AND NOT pin k-1)
  *   [2] CRCSW  a second CRC configuration per SM, switched by `set crc`
  *   [3] IDLE   idle level on the OUT pins while OUT waits for data
- *   [4] FBUF   a 32 x 32 bit frame buffer that streams into TX FIFOs
+ *   [4] FBUF   a 32 x 32 bit frame buffer that streams into TX FIFOs, built
+ *              as a rotating ring (no wide read multiplexer)
  *
  * Pins
  *   ui_in[0]    host SCK          ui_in[7:3]  G16..G20 (inputs)
@@ -151,23 +152,21 @@ module tt_um_raghuavy_polyglot #(
   reg  [15:0] chain_cfg;
   reg  [1023:0] imem;   // 64 x 16 bit program memory, entry n at [16n+15:16n]
 
-  // v3 frame buffer: host port through BUF_ADDR / BUF_DATA, one shared read
-  // port that the host and the SM streams take turns on
+  // v3 frame buffer, built as a ring that rotates one word every clock, so
+  // there is no 32 way read multiplexer and almost every wire joins
+  // neighbours. fb_head is the address of the word in slot 0. Everything
+  // reads slot 0 when its address comes round (at most 31 clocks later): the
+  // streams pop their next word then, and the host port keeps the words at
+  // its pointer and the one after in hw0 and hw1, so a BUF_DATA read always
+  // answers at once. A host write waits in fb_pw until its address is in
+  // slot 0 and goes into slot 31 as the ring turns.
   reg  [32*FB_WORDS-1:0] fbuf;
-  reg  [4:0]  fb_hptr;
-  wire [3:0]  bs_req;                       // SM n's stream wants a word
-  wire [19:0] bs_ptr;                       // SM n's stream read pointer
-  wire        fb_host = (F_FBUF != 0) && is_glob && (bus_addr[3:0] == 4'hF);
-  wire [3:0]  bs_grant;
-  assign bs_grant[0] = !fb_host && bs_req[0];
-  assign bs_grant[1] = !fb_host && bs_req[1] && !bs_req[0];
-  assign bs_grant[2] = !fb_host && bs_req[2] && !(|bs_req[1:0]);
-  assign bs_grant[3] = !fb_host && bs_req[3] && !(|bs_req[2:0]);
-  wire [4:0]  fb_raddr = fb_host     ? fb_hptr :
-                         bs_grant[0] ? bs_ptr[4:0]   :
-                         bs_grant[1] ? bs_ptr[9:5]   :
-                         bs_grant[2] ? bs_ptr[14:10] : bs_ptr[19:15];
-  wire [31:0] fb_rdata = (F_FBUF != 0) ? fbuf[32*fb_raddr +: 32] : 32'd0;
+  reg  [4:0]  fb_hptr, fb_head, fb_pw_addr;
+  reg  [31:0] fb_pw_data, fb_hw0, fb_hw1;
+  reg         fb_pw_valid;
+  wire        fb_host  = (F_FBUF != 0) && is_glob && (bus_addr[3:0] == 4'hF);
+  wire        fb_land  = fb_pw_valid && (fb_pw_addr == fb_head);
+  wire [31:0] fb_hword = fb_land ? fb_pw_data : fbuf[31:0];   // the word now at slot 0
 
   wire [7:0]  sm_irq_set [0:3];
   wire [7:0]  sm_irq_clr [0:3];
@@ -208,6 +207,12 @@ module tt_um_raghuavy_polyglot #(
       imem           <= 1024'd0;
       comp           <= 14'd0;
       fb_hptr        <= 5'd0;
+      fb_head        <= 5'd0;
+      fb_pw_valid    <= 1'b0;
+      fb_pw_addr     <= 5'd0;
+      fb_pw_data     <= 32'd0;
+      fb_hw0         <= 32'd0;
+      fb_hw1         <= 32'd0;
     end else begin
       sm_restart     <= 4'd0;
       clkdiv_restart <= 4'd0;
@@ -224,12 +229,26 @@ module tt_um_raghuavy_polyglot #(
       if (g_wr && reg_off == 4'hB) chain_cfg <= bus_wdata[15:0] & 16'h7777;
       if (F_CPIN != 0 && g_wr && reg_off == 4'hD) comp <= bus_wdata[14:1];
       if (F_FBUF != 0) begin
+        fb_head <= fb_head + 5'd1;
         if (g_wr && reg_off == 4'hE)
           fb_hptr <= bus_wdata[4:0];
-        if (g_wr && reg_off == 4'hF)
+        if (g_wr && reg_off == 4'hF) begin
+          fb_hptr     <= fb_hptr + 5'd1;
+          fb_pw_valid <= 1'b1;
+          fb_pw_addr  <= fb_hptr;
+          fb_pw_data  <= bus_wdata;
+        end else if (fb_land) begin
+          fb_pw_valid <= 1'b0;
+        end
+        // SCK is at most clk/8, so successive words are 256 clocks or more apart
+        if (bus_rd_ack && fb_host) begin
           fb_hptr <= fb_hptr + 5'd1;
-        if (bus_rd_ack && fb_host)
-          fb_hptr <= fb_hptr + 5'd1;
+          fb_hw0  <= fb_hw1;
+        end else if (fb_head == fb_hptr) begin
+          fb_hw0  <= fb_hword;
+        end
+        if (fb_head == fb_hptr + 5'd1)
+          fb_hw1 <= fb_hword;
       end
       irq_flags <= (irq_flags & ~(host_irq_clr | sm_irq_clr[0] | sm_irq_clr[1] |
                                   sm_irq_clr[2] | sm_irq_clr[3]))
@@ -238,10 +257,10 @@ module tt_um_raghuavy_polyglot #(
     end
   end
 
-  // the buffer words have no reset
+  // the buffer words have no reset; slot 0 goes round to slot 31
   always @(posedge clk) begin
-    if (F_FBUF != 0 && g_wr && reg_off == 4'hF)
-      fbuf[32*fb_hptr +: 32] <= bus_wdata;
+    if (F_FBUF != 0)
+      fbuf <= {fb_hword, fbuf[32*FB_WORDS-1:32]};
   end
 
   // ---------------------------------------------------------------------------
@@ -288,8 +307,6 @@ module tt_um_raghuavy_polyglot #(
       assign sm_pwa[6*i+:6]      = 6'd0;
       assign sm_pwd[16*i+:16]    = 16'd0;
       assign ext_rdata[32*i+:32] = 32'd0;
-      assign bs_req[i]           = 1'b0;
-      assign bs_ptr[5*i+:5]      = 5'd0;
       assign bst_rdata[32*i+:32] = 32'd0;
     end
     for (i = 0; i < NUM_SM; i = i + 1) begin : g_sm
@@ -495,9 +512,8 @@ module tt_um_raghuavy_polyglot #(
       wire [1:0]  sm_buf_arg;
       wire        bst_wr    = bus_wr && is_bst && (bst_sel == i);
       wire        bs_rewind = (F_FBUF != 0) && sm_buf_cmd && sm_buf_arg[0] && (bs_len != 6'd0);
-      wire        bs_push   = bs_grant[i];
-      assign bs_req[i]      = (F_FBUF != 0) && bs_busy && !htx_full[i];
-      assign bs_ptr[5*i+:5] = bs_ptr_r;
+      // pop when this stream's next word is in slot 0 and the TX FIFO has room
+      wire        bs_push   = (F_FBUF != 0) && bs_busy && !htx_full[i] && (fb_head == bs_ptr_r);
       assign bst_rdata[32*i+:32] = (F_FBUF != 0) ?
           {bs_left, 1'b0, bs_ptr_r, 3'd0, bs_busy, 2'd0, bs_len, 3'd0, bs_start} : 32'd0;
 
@@ -537,7 +553,7 @@ module tt_um_raghuavy_polyglot #(
       // source's RX head. While a stream runs, host writes and the chain wait.
       wire        host_tx_wr   = wr && (reg_off == 4'h0) && !chain_en && !bs_busy;
       wire        tx_in_push   = bs_busy ? bs_push : (chain_en ? chain_xfer[i] : host_tx_wr);
-      wire [31:0] tx_in_data   = bs_busy ? fb_rdata :
+      wire [31:0] tx_in_data   = bs_busy ? fb_hword :
                                  (chain_en ? hrx_data[32*chain_src +: 32] : bus_wdata);
       wire        host_rx_rd   = bus_rd_ack && sel && (reg_off == 4'h1);
       wire        rx_out_pop   = host_rx_rd || chain_pop[i];
@@ -818,7 +834,7 @@ module tt_um_raghuavy_polyglot #(
         4'hD: bus_rdata = (F_CPIN != 0) ? {17'd0, comp, 1'b0} : 32'd0;
         // BUF_ADDR: [31:24] buffer words (0 when there is no buffer), [4:0] pointer
         4'hE: bus_rdata = (F_FBUF != 0) ? {FB_WORDS[7:0], 19'd0, fb_hptr} : 32'd0;
-        4'hF: bus_rdata = fb_rdata;
+        4'hF: bus_rdata = (F_FBUF != 0) ? fb_hw0 : 32'd0;
         default: bus_rdata = 32'd0;
       endcase
     end else if (is_sm) begin
@@ -840,6 +856,6 @@ module tt_um_raghuavy_polyglot #(
   assign uio_oe  = gpio_oe[7:0];
 
   wire _unused = &{ena, bus_rd, sm_restart, clkdiv_restart, htx_full, chain_pop, sm_pw_ack,
-                   FEATURES, bs_grant[3], 1'b0};
+                   FEATURES, 1'b0};
 
 endmodule
