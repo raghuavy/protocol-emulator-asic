@@ -57,6 +57,12 @@ jobs:
               os.system("cp %s /tmp/res/metrics_full.json" % found[0])
           for f in glob.glob("tt_submission/stats/*"):
               os.system("cp '%s' /tmp/res/" % f)
+          # signoff timing reports for the slow corner (the critical paths), cut to a sane size
+          sta = sorted(glob.glob("runs/*/*-openroad-stapostpnr/nom_slow_1p08V_125C"))
+          if sta:
+              for r in ("wns.max.rpt", "ws.max.rpt", "violator_list.rpt", "max.rpt", "skew.max.rpt"):
+                  if os.path.exists(os.path.join(sta[-1], r)):
+                      os.system("head -n 6000 '%s/%s' > '/tmp/res/slow_%s'" % (sta[-1], r, r))
           short = {k: out.get("metrics", {}).get(k) for k in
                    ("design__instance__utilization", "timing__setup__ws", "timing__hold__ws",
                     "timing__setup_vio__count", "timing__hold_vio__count")}
