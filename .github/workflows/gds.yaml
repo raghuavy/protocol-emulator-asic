@@ -57,6 +57,29 @@ jobs:
               os.system("cp %s /tmp/res/metrics_full.json" % found[0])
           for f in glob.glob("tt_submission/stats/*"):
               os.system("cp '%s' /tmp/res/" % f)
+          runs = sorted(glob.glob("runs/wokwi/[0-9]*"))
+          with open("/tmp/res/runtimes.txt", "w") as f:
+              for d in runs:
+                  if os.path.exists(d + "/runtime.txt"):
+                      f.write("%s %s\n" % (open(d + "/runtime.txt").read().strip(), os.path.basename(d)))
+          for d in runs:
+              if "stapostpnr" in d:
+                  os.system("cp %s/summary.rpt /tmp/res/ 2>/dev/null" % d)
+                  for c in glob.glob(d + "/nom_*"):
+                      for k in ("max", "min"):
+                          os.system("head -n 400 %s/%s.rpt > /tmp/res/%s_%s.rpt 2>/dev/null" % (c, k, os.path.basename(c), k))
+          if runs:
+              os.system("tail -n 60 %s/*.log > /tmp/res/last_step.txt 2>/dev/null" % runs[-1])
+          for d in runs:
+              if d.endswith("detailedrouting"):
+                  os.system("grep -hE 'optimization iteration|Completing 100|elapsed time|Metal[0-9]|Via[0-9]|Number of' %s/*.log | tail -n 900 > /tmp/res/routing.txt" % d)
+          os.makedirs("/tmp/res/out", exist_ok=True)
+          for f in glob.glob("tt_submission/*"):
+              if os.path.isfile(f):
+                  g = "/tmp/res/out/" + os.path.basename(f) + ".gz"
+                  os.system("gzip -9 -c '%s' > '%s'" % (f, g))
+                  if os.path.getsize(g) > 95e6:
+                      os.remove(g)
           short = {k: out.get("metrics", {}).get(k) for k in
                    ("design__instance__utilization", "timing__setup__ws", "timing__hold__ws",
                     "timing__setup_vio__count", "timing__hold_vio__count")}

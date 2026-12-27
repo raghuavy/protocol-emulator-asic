@@ -5,7 +5,7 @@ project:
   discord:      ""
   description:  "PIO style state machines with wire automata, traps, CRC units and self loading that bit bang any serial protocol"
   language:     "Verilog"
-  clock_hz:     25000000
+  clock_hz:     40000000
 
   # How many tiles your design occupies? A single tile is about 202x155 uM.
   tiles: "8x4"    # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2, 8x2, 3x4, 4x4, 5x4, 6x4 or 8x4
@@ -18,9 +18,7 @@ project:
   # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
   source_files:
     - "project.v"
-    - "pg_sm.v"
-    - "pg_fifo.v"
-    - "pg_host_spi.v"
+    - "sram_bb.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
