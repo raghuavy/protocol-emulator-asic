@@ -33,7 +33,16 @@ class RepairDesign(OpenROAD.RepairDesignPostGPL):
 @Step.factory.register()
 class ConnectGuides(OdbpyStep):
     id = "Project.ConnectGuides"
-    name = "Join Guides That Run Across Their Layer"
+    name = "Check and Join Routing Guides"
 
     def get_script_path(self):
         return os.path.join(HERE, "odb_guides.py")
+
+
+@Step.factory.register()
+class IRDropReport(OpenROAD.IRDropReport):
+    id = "Project.IRDropReport"
+    name = "IR Drop Report With the SRAM as Laid Out"
+
+    def get_script_path(self):
+        return os.path.join(HERE, "irdrop.tcl")

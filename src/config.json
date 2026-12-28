@@ -34,7 +34,8 @@
     "substituting_steps": {
       "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
       "OpenROAD.RepairDesignPostGPL": "Project.RepairDesign",
-      "-OpenROAD.DetailedRouting": "Project.ConnectGuides"
+      "-OpenROAD.DetailedRouting": "Project.ConnectGuides",
+      "OpenROAD.IRDropReport": "Project.IRDropReport"
     }
   },
   "MACROS": {
@@ -95,5 +96,6 @@
   "PDN_MULTILAYER": 0,
   "MAGIC_DEF_LABELS": 0,
   "MAGIC_WRITE_LEF_PINONLY": 1,
-  "SIGNOFF_SDC_FILE": "dir::signoff.sdc"
+  "SIGNOFF_SDC_FILE": "dir::signoff.sdc",
+  "GRT_ADJUSTMENT": 0.15
 }
