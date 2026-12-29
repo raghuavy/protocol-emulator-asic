@@ -4,7 +4,7 @@
   "SYNTH_STRATEGY": "AREA 0",
   "CLOCK_PERIOD": 16.667,
   "PL_RESIZER_SETUP_SLACK_MARGIN": 1.5,
-  "GRT_RESIZER_SETUP_SLACK_MARGIN": 2.0,
+  "GRT_RESIZER_SETUP_SLACK_MARGIN": 1.0,
   "CLOCK_UNCERTAINTY_CONSTRAINT": 0.1,
   "LAYERS_RC": {
     "*": {
@@ -34,7 +34,10 @@
     "substituting_steps": {
       "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
       "OpenROAD.RepairDesignPostGPL": "Project.RepairDesign",
+      "OpenROAD.ResizerTimingPostCTS": "Project.ResizerTimingPostCTS",
+      "OpenROAD.ResizerTimingPostGRT": "Project.ResizerTimingPostGRT",
       "-OpenROAD.DetailedRouting": "Project.ConnectGuides",
+      "OpenROAD.DetailedRouting": "Project.DetailedRouting",
       "OpenROAD.IRDropReport": "Project.IRDropReport"
     }
   },

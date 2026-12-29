@@ -23,6 +23,7 @@ jobs:
 
       - name: Build GDS
         id: build
+        timeout-minutes: 340            # so that there is time left to hand back what it did
         uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
@@ -72,7 +73,8 @@ jobs:
               os.system("tail -n 60 %s/*.log > /tmp/res/last_step.txt 2>/dev/null" % runs[-1])
           for d in runs:
               if d.endswith("detailedrouting"):
-                  os.system("grep -hE 'optimization iteration|Completing 100|elapsed time|Metal[0-9]|Via[0-9]|Number of' %s/*.log | tail -n 900 > /tmp/res/routing.txt" % d)
+                  os.system("grep -hE 'iteration\.|Completing 100|elapsed time|Metal[0-9]|Via[0-9]|Number of|violations left|cells moved|taken out' %s/*.log | tail -n 1500 > /tmp/res/routing.txt" % d)
+                  os.system("cp %s/*.drc /tmp/res/ 2>/dev/null" % d)
           os.makedirs("/tmp/res/out", exist_ok=True)
           for f in glob.glob("tt_submission/*"):
               if os.path.isfile(f):
