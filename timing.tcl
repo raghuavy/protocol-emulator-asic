@@ -83,7 +83,9 @@ proc repair_timing { args } {
         drive_long_wires [lindex $args [expr {[lsearch $args "-setup_margin"] + 1}]]
     }
     repair_timing_as_it_is {*}$args
-    if { "-setup" in $args } {
+    # Not after global routing: there remove_buffers crashed OpenROAD 26.4 in GlobalRouter::removeNet (official build
+    # 52530918294, 9 buffers). The chains that matter come from the repair after the clock tree, before any routing.
+    if { "-setup" in $args && $::env(TIMING_WIRES) ne "-global_routing" } {
         set found [chained_buffers]
         puts "\[INFO\] [llength $found] buffers that only drive another buffer beside them taken out"
         if { [llength $found] } {
