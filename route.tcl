@@ -12,7 +12,7 @@
 # This gives the router twelve rounds. If something is left, the cells around it
 # move a little apart, the wires of every net that is attached to one of them or
 # that takes part in a violation are forgotten, and the router does those nets
-# again. (It has to be all of them: a violation between wires that stay is
+# again, each time in another order. (It has to be all of them: a violation between wires that stay is
 # reported again, but in a second call the router does not work on it.) Then the
 # same for the antenna rule: diodes where the wires need them, and again.
 # LibreLane's own step for that comes next in the flow and finds nothing to do.
@@ -135,9 +135,10 @@ proc spread_cells {boxes sites reach} {
 }
 
 set run 0
-proc route {rounds} {
+proc route {rounds {seed ""}} {                 ;# a seed of its own changes the order in which the router takes the nets
     global run
-    drt_run $run -droute_end_iter $rounds -or_seed $::env(DRT_SEED) -verbose 1
+    if { $seed eq "" } { set seed $::env(DRT_SEED) }
+    drt_run $run -droute_end_iter $rounds -or_seed $seed -verbose 1
     incr run
     return [llength [spots]]
 }
@@ -145,10 +146,10 @@ proc route {rounds} {
 proc route_all {rounds} {
     set left [route $rounds]
     if { $left > 0 && [info exists ::env(KEEP_STUCK_LAYOUT)] } { write_db $::env(STEP_DIR)/stuck$::run.odb }
-    foreach {sites reach} {1 {3 3} 1 {6 5} 2 {3 3} 2 {6 5} 3 {4 5} 3 {8 9}} {
+    foreach {sites reach seed} {1 {3 3} 11 1 {6 5} 23 2 {3 3} 37 2 {6 5} 51 3 {4 5} 67 3 {8 9} 83} {
         if { $left == 0 } { return }
         spread_cells [spots] $sites $reach
-        set left [route 8]
+        set left [route 8 $seed]
     }
     if { $left > 0 } { route $::env(DRT_OPT_ITERS) }
 }
